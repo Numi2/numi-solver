@@ -1,4 +1,5 @@
 #include "ClothCapture.hpp"
+#include "PlatenProbe.hpp"
 #include <chrono>
 #include <cstdlib>
 #include <iomanip>
@@ -14,6 +15,7 @@ static unsigned positive(const char *text, unsigned limit) {
 int main(int argc, char **argv) {
     @autoreleasepool {
         try {
+            if (argc > 1 && std::string(argv[1]) == "--platen") return runPlaten(argc, argv);
             if (argc < 8 || argc > 11)
                 throw std::runtime_error(
                     "usage: numi-cloth library weights drop|drape|layers|overflow|cross|rollback|press|fast-pad "
@@ -58,7 +60,7 @@ int main(int argc, char **argv) {
             Capture capture(argc > 8 ? argv[8] : "", mesh, scene, 1.f / 300, material, method, friction, iters);
             capture.frame(cloth);
             double peakLoad = 0;
-            unsigned retries = 0;
+            unsigned retries = 0, flightSteps = 0;
             double sum = 0;
             std::vector<double> times;
             unsigned rejected = 0, maxStatus = 0;
@@ -74,15 +76,10 @@ int main(int argc, char **argv) {
                                    end = {.012f, .008f, height(i + 1), .015f};
                         ((nccloth::PadMotion *)cloth.pads.contents)[0] = {start, end, end, {friction, 180, 1, 0}};
                     }
-                    auto cmd = [queue commandBuffer];
                     auto t = std::chrono::steady_clock::now();
-                    cloth.prepare(cmd, method == "lbfgs", scene == "rollback" ? 0.f : .0005f,
-                                  scene == "rollback" ? 0.f : .03f);
-                    cloth.commit(cmd);
-                    [cmd commit];
-                    [cmd waitUntilCompleted];
-                    if (cmd.error)
-                        throw std::runtime_error(cmd.error.localizedDescription.UTF8String);
+                    bool translated = cloth.advance(queue, method == "lbfgs", scene == "rollback" ? 0.f : .0005f,
+                                                    scene == "rollback" ? 0.f : .03f);
+                    flightSteps += unsigned(translated);
                     auto result = *(Receipt *)cloth.receipt.contents;
                     if (result.status == 32 && !cloth.vertexOnly && scene != "rollback" && iters < 80) {
                         ++retries;
@@ -133,8 +130,8 @@ int main(int argc, char **argv) {
             std::cout << "{\"device\":\"" << gpu.device.name.UTF8String << "\",\"scene\":\"" << scene
                       << "\",\"solver\":\"" << method << "\",\"vertices\":" << mesh.rest.size()
                       << ",\"triangles\":" << mesh.triangles << ",\"acceptedSteps\":" << r.steps
-                      << ",\"requestedSteps\":" << steps << ",\"retryCount\":" << retries
-                      << ",\"coldSubstepMs\":" << cold << ",\"peakPadForceN\":" << peakLoad
+                      << ",\"translationSteps\":" << flightSteps << ",\"requestedSteps\":" << steps << ",\"retryCount\":" << retries
+                      << ",\"totalSubstepMs\":" << sum << ",\"coldSubstepMs\":" << cold << ",\"peakPadForceN\":" << peakLoad
                       << ",\"rejections\":" << rejected << ",\"failureBits\":" << maxStatus
                       << ",\"initialGradientRmsN\":" << r.initialRms << ",\"finalGradientRmsN\":" << r.rms
                       << ",\"peakMotionM\":" << motion << ",\"meanHeightM\":" << center / mesh.rest.size()

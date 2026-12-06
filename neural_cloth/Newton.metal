@@ -3,6 +3,7 @@
 // a successful primary solve. The line search uses the same total potential.
 struct NewtonState{uint run,active,accepted,pass; float rz,nextRz,h,alpha,energy,rms,lastEnergy,pad;};
 struct Krylov{float4 r,p,d,hp;};
+#include "Tangent.metalh"
 kernel void cloth_newton_begin(device const uint* status [[buffer(0)]],device uint* args [[buffer(1)]],
      device NewtonState* s [[buffer(2)]],device uint* repaired [[buffer(3)]],constant uint& n [[buffer(4)]],uint id [[thread_position_in_grid]]){
     uint run=status[0]==32;*s=NewtonState{};s->run=run;repaired[0]=run;
@@ -14,7 +15,9 @@ kernel void cloth_newton_field(device const float4* x [[buffer(0)]],device const
     device const PadMotion* pads [[buffer(6)]],device const Pair* pairs [[buffer(7)]],device const uint* slots [[buffer(8)]],
     device const uint* incidence [[buffer(9)]],device const uint* degrees [[buffer(10)]],
     device const uint* pins [[buffer(11)]],device float4* g [[buffer(12)]],constant Config& c [[buffer(13)]],
+    device const NewtonState* state [[buffer(14)]],constant uint& phase [[buffer(15)]],
     uint id [[thread_position_in_grid]],uint lane [[thread_index_in_simdgroup]]){
+    if((phase==1 && !state->active)||(phase==2 && state->accepted))return;
     uint i=id/32;if(i>=c.counts.x)return;
     LocalObjective obj={x,old,vel,elements,offsets,entries,pads,pairs,slots,incidence,degrees};
     float4 v=localVariation(obj,i,x[i].xyz,c,lane,true);
@@ -25,37 +28,53 @@ kernel void cloth_cg_init(device const float4* g [[buffer(0)]],device const floa
                          device Krylov* cg [[buffer(2)]],constant uint& n [[buffer(3)]],uint i [[thread_position_in_grid]]){
     if(i>=n)return;float3 r=-g[i].xyz;cg[i]={float4(r,0),float4(inv[i]*r,0),float4(0),float4(0)};
 }
-kernel void cloth_cg_scale(device Krylov* cg [[buffer(0)]],device NewtonState* s [[buffer(1)]],
-                          device const float4* g [[buffer(2)]],constant uint2& spec [[buffer(3)]],
-                          uint lane [[thread_index_in_simdgroup]]){
-    if(!s->run)return;float maxP=0,rz=0,E=0;
-    for(uint i=lane;i<spec.x;i+=32){maxP=max(maxP,length(cg[i].p.xyz));
-        if(spec.y==0){rz+=dot(cg[i].r.xyz,cg[i].p.xyz);E+=g[i].w;}}
+// Cached products act on the direction directly. Initialize the reduction once
+// per Newton iterate; no perturbation points or probe scales are needed.
+kernel void cloth_cg_start(device const Krylov* cg [[buffer(0)]],device NewtonState* s [[buffer(1)]],
+        device const float4* g [[buffer(2)]],constant uint& n [[buffer(3)]],uint lane [[thread_index_in_simdgroup]]){
+    if(!s->run)return;
+    float rz=0,E=0;
+    for(uint i=lane;i<n;i+=32){rz+=dot(cg[i].r.xyz,cg[i].p.xyz);E+=g[i].w;}
+    rz=simd_sum(rz);E=simd_sum(E);
+    if(lane==0){s->rz=rz;s->active=uint(rz>1.e-24f);s->lastEnergy=E;s->accepted=0;}
+}
+// A SIMD group owns each Krylov reduction. Consume its scalars in-register
+// before publishing the probe, avoiding a second dispatch and global barrier.
+kernel void cloth_cg_probe(device const Krylov* cg [[buffer(0)]],device NewtonState* s [[buffer(1)]],
+        device const float4* g [[buffer(2)]],device const float4* x [[buffer(3)]],
+        device float4* trial [[buffer(4)]],constant uint2& spec [[buffer(5)]],uint lane [[thread_index_in_simdgroup]]){
+    if(!s->run)return;
+    float maxP=0,rz=0,E=0;
+    for(uint i=lane;i<spec.x;i+=32){
+        maxP=max(maxP,length(cg[i].p.xyz));
+        if(spec.y==0){rz+=dot(cg[i].r.xyz,cg[i].p.xyz);E+=g[i].w;}
+    }
     maxP=simd_max(maxP);rz=simd_sum(rz);E=simd_sum(E);
-    if(lane==0){s->h=3.e-6f/max(1.e-12f,maxP);
-        if(spec.y==0){s->rz=rz;s->active=uint(rz>1.e-24f);s->lastEnergy=E;s->accepted=0;}}
+    float h=3.e-6f/max(1.e-12f,maxP);
+    if(lane==0){
+        s->h=h;
+        if(spec.y==0){s->rz=rz;s->active=uint(rz>1.e-24f);s->lastEnergy=E;s->accepted=0;}
+    }
+    for(uint i=lane;i<spec.x;i+=32)trial[i]=float4(x[i].xyz+h*cg[i].p.xyz,x[i].w);
 }
-kernel void cloth_cg_probe(device const float4* x [[buffer(0)]],device const Krylov* cg [[buffer(1)]],
-             device const NewtonState* s [[buffer(2)]],device float4* trial [[buffer(3)]],
-             constant uint& n [[buffer(4)]],uint i [[thread_position_in_grid]]){
-    if(i<n)trial[i]=float4(x[i].xyz+s->h*cg[i].p.xyz,x[i].w);
-}
-kernel void cloth_cg_curvature(device const float4* g [[buffer(0)]],device const float4* probe [[buffer(1)]],
+kernel void cloth_cg_update(device const float4* g [[buffer(0)]],device const float4* probe [[buffer(1)]],
      device Krylov* cg [[buffer(2)]],device NewtonState* s [[buffer(3)]],device const float4* old [[buffer(4)]],
-     constant Config& c [[buffer(5)]],uint lane [[thread_index_in_simdgroup]]){
-    if(!s->active)return;float denom=0;
-    for(uint i=lane;i<c.counts.x;i+=32){float3 hp=(probe[i].xyz-g[i].xyz)/s->h+
-        (.06f*old[i].w/(c.material.x*c.material.x))*cg[i].p.xyz;
-        cg[i].hp=float4(hp,0);denom+=dot(hp,cg[i].p.xyz);}
-    denom=simd_sum(denom);if(lane==0){if(!(denom>1.e-20f)){s->active=0;s->alpha=0;}else s->alpha=s->rz/denom;}
-}
-kernel void cloth_cg_update(device Krylov* cg [[buffer(0)]],device const float3x3* inv [[buffer(1)]],
-             device NewtonState* s [[buffer(2)]],constant uint& n [[buffer(3)]],uint lane [[thread_index_in_simdgroup]]){
-    if(!s->active)return;float rz=0;
-    for(uint i=lane;i<n;i+=32){cg[i].d.xyz+=s->alpha*cg[i].p.xyz;cg[i].r.xyz-=s->alpha*cg[i].hp.xyz;
-        float3 z=inv[i]*cg[i].r.xyz;cg[i].hp=float4(z,0);rz+=dot(cg[i].r.xyz,z);}
-    rz=simd_sum(rz);float beta=rz/max(s->rz,1.e-24f);
-    for(uint i=lane;i<n;i+=32)cg[i].p.xyz=cg[i].hp.xyz+beta*cg[i].p.xyz;
+     device const float3x3* inv [[buffer(5)]],constant Config& c [[buffer(6)]],constant uint& cached [[buffer(7)]],uint lane [[thread_index_in_simdgroup]]){
+    if(!s->active)return;
+    float denom=0,rz=0,previous=s->rz;
+    for(uint i=lane;i<c.counts.x;i+=32){
+        float3 hp=(cached?probe[i].xyz:(probe[i].xyz-g[i].xyz)/s->h)+(.06f*old[i].w/(c.material.x*c.material.x))*cg[i].p.xyz;
+        cg[i].hp=float4(hp,0);denom+=dot(hp,cg[i].p.xyz);
+    }
+    denom=simd_sum(denom);
+    if(!(denom>1.e-20f)){if(lane==0){s->active=0;s->alpha=0;}return;}
+    float alpha=previous/denom;
+    for(uint i=lane;i<c.counts.x;i+=32){
+        cg[i].d.xyz+=alpha*cg[i].p.xyz;cg[i].r.xyz-=alpha*cg[i].hp.xyz;
+        float3 z=inv[i]*cg[i].r.xyz;cg[i].hp=float4(z,0);rz+=dot(cg[i].r.xyz,z);
+    }
+    rz=simd_sum(rz);float beta=rz/max(previous,1.e-24f);
+    for(uint i=lane;i<c.counts.x;i+=32)cg[i].p.xyz=cg[i].hp.xyz+beta*cg[i].p.xyz;
     if(lane==0){s->rz=rz;if(rz<=1.e-24f)s->active=0;}
 }
 kernel void cloth_newton_trial(device const float4* x [[buffer(0)]],device const float4* old [[buffer(1)]],device const Krylov* cg [[buffer(2)]],

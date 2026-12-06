@@ -30,7 +30,7 @@ inline float4 localVariation(thread const LocalObjective& obj,uint i,float3 tria
     for(uint j=lane;j<obj.degrees[i];j+=32){
         uint key=obj.incidence[i*c.limits.y+j],corner=key%4,slot=obj.slots[key/4];auto nodes=obj.pairs[slot].nodes;
         float3 x[4],old[4];for(uint k=0;k<4;++k){x[k]=k==corner?trial:obj.x[nodes[k]].xyz;old[k]=obj.old[nodes[k]].xyz;}
-        auto t=selfTerm(slot/c.limits.x<c.counts.x,x,old,c);
+        auto t=selfTerm(obj.pairs[slot],x,old,c);
         grad+=t.weights[corner]*t.grad.xyz+t.slipWeights[corner]*t.slip.xyz;E+=(t.grad.w+t.slip.w)*(shared?.25f:1.f);
     }
     return simd_sum(float4(grad,E));

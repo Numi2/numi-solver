@@ -48,6 +48,8 @@ ClothSolver::ClothSolver(Device &gpu, const Mesh &mesh, const std::string &weigh
     entries_ = upload(gpu, mesh.entries);
     diagonal_ = gpu.allocate(n_ * 48);
     parts_ = gpu.allocate(mesh.elements.size() * 64);
+    packetBounds_ = gpu.allocate(32 * ((mesh.triangles + nccloth::packetWidth - 1) / nccloth::packetWidth +
+                                      (mesh.edges.size() + nccloth::packetWidth - 1) / nccloth::packetWidth));
     pairs_ = gpu.allocate(size_t(capacity_) * sizeof(nccloth::Pair));
     counts_ = gpu.allocate(rows_ * 4);
     slots_ = gpu.allocate(capacity_ * 4);
@@ -118,6 +120,14 @@ void ClothSolver::indirect(Command cmd, const char *name, std::initializer_list<
                           threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     [enc endEncoding];
 }
+void ClothSolver::buildPairs(Command cmd) {
+    gpu_.encode(cmd, "cloth_packet_bounds", packetBounds_.length / 32, {positions, elements_, edges_, packetBounds_},
+                &config_, sizeof(config_));
+    gpu_.encode(cmd, "cloth_pairs", rows_, {positions, elements_, edges_, pairs_, counts_, status_, packetBounds_}, &config_,
+                sizeof(config_));
+    gpu_.encode(cmd, "cloth_incidence", 1, {pairs_, counts_, slots_, incidence_, degrees_, total_, status_},
+                &config_, sizeof(config_));
+}
 void ClothSolver::force(Command cmd, Buffer x, Buffer dst) {
     gpu_.encode(cmd, "cloth_elements", config_.counts.w, {x, elements_, parts_, status_}, &config_,
                 sizeof(config_));
@@ -141,21 +151,21 @@ void ClothSolver::prepare(Command cmd, bool numerical, float absRms, float relRm
                {hist_.gradient, nextHist_.gradient},
                {hist_.applied, nextHist_.applied},
                {hist_.logScale, nextHist_.logScale}});
-    gpu_.encode(cmd, "cloth_pairs", rows_, {positions, elements_, edges_, pairs_, counts_, status_}, &config_,
-                sizeof(config_));
-    gpu_.encode(cmd, "cloth_incidence", 1, {pairs_, counts_, slots_, incidence_, degrees_, total_, status_},
-                &config_, sizeof(config_));
+    buildPairs(cmd);
     gpu_.encode(cmd, "cloth_predict", n_, {velocity, choice_}, &config_, sizeof(config_));
     gpu_.encode(cmd, "cloth_bound", n_, {candidate, positions, choice_, delta_, net_.pins, status_}, &config_,
                 sizeof(config_));
     gpu_.encode(cmd, "cloth_one", 1, {fraction_});
     indirect(cmd, "cloth_pair_limit", {candidate, delta_, pairs_, slots_, total_, fraction_});
     gpu_.encode(cmd, "cloth_apply", n_, {candidate, delta_, fraction_});
-    force(cmd, candidate, gradient_);
+    force(cmd, candidate, newtonFirst ? trialGradient_ : gradient_);
     simd_float2 threshold = {absRms, relRms};
-    if (vertexOnly)
+    if (newtonFirst)
+        gpu_.encode(cmd, "cloth_precondition", n_,
+                    {candidate, elements_, offsets_, entries_, diagonal_, positions, pads}, &config_, sizeof(config_));
+    if (vertexOnly || newtonFirst)
         gpu_.encode(cmd, "cloth_save", 1, {iter_, lbCount_}, &threshold, sizeof(threshold));
-    for (unsigned j = 0; !vertexOnly && j < config_.limits.z; ++j) {
+    for (unsigned j = 0; !vertexOnly && !newtonFirst && j < config_.limits.z; ++j) {
         if (j % 6 == 0)
             gpu_.encode(cmd, "cloth_precondition", n_,
                         {candidate, elements_, offsets_, entries_, diagonal_, positions, pads}, &config_,
@@ -185,7 +195,7 @@ void ClothSolver::prepare(Command cmd, bool numerical, float absRms, float relRm
         net_.accept(cmd, gradient_, delta_, nextHist_);
         gpu_.encode(cmd, "cloth_keep_gradient", n_, {trialGradient_, gradient_, iter_});
     }
-    force(cmd, candidate, trialGradient_);
+    if (!newtonFirst) force(cmd, candidate, trialGradient_);
     simd_float4 check = {float(n_), absRms, relRms, 0};
     gpu_.encode(cmd, "cloth_accept_step", 32, {candidate, positions, iter_, status_, receipt, trialGradient_},
                 &check, sizeof(check), 32);
@@ -207,6 +217,7 @@ void ClothSolver::prepare(Command cmd, bool numerical, float absRms, float relRm
     gpu_.encode(cmd, "cloth_accept_step", 32, {candidate, positions, iter_, status_, receipt, trialGradient_},
                 &check, sizeof(check), 32);
 }
+#include "FreeSheet.inc"
 #include "NewtonEncoder.inc"
 void ClothSolver::repair(Command cmd, unsigned sweeps, simd_float2 tolerance) {
     unsigned colors = unsigned(colorOffsets_.size() - 1);

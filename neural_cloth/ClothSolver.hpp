@@ -15,11 +15,12 @@ class ClothSolver {
     nccloth::Config config_;
     unsigned n_, rows_, capacity_;
     Buffer elements_, edges_, parts_, offsets_, entries_, diagonal_, pairs_, counts_, slots_, incidence_, degrees_;
-    Buffer total_, pairResult_, status_, iter_, gradient_, trialGradient_, jacobi_, choice_, delta_, fraction_,
+    Buffer packetBounds_, total_, pairResult_, status_, iter_, gradient_, trialGradient_, jacobi_, choice_, delta_, fraction_,
         before_, oldScale_;
     std::vector<uint32_t> colorOffsets_;
     Buffer colorNodes_, colorIndices_, repairDispatch_, repaired_;
-    Buffer newtonArgs_, newtonState_, newtonTrial_, newtonGradient_, krylov_;
+    void allocateTangent();
+    Buffer rowStarts_, rowNodes_, blockStarts_, blockPieces_, rowMatrix_, tangent_, newtonArgs_, newtonState_, newtonTrial_, newtonGradient_, krylov_;
     void newton(Command cmd, simd_float2 tolerance);
     void repair(Command cmd, unsigned sweeps, simd_float2 tolerance);
     Buffer lbS_, lbY_, lbCount_, lbPrev_;
@@ -27,6 +28,10 @@ class ClothSolver {
     std::vector<Buffer> checkpoint_, initial_;
     std::array<Buffer, 6> acceptedState() const;
     History hist_, nextHist_;
+    void buildPairs(Command cmd);
+    std::vector<simd_float4> flightElastic_;
+    bool flightChecked_ = false;
+    bool translateFreeSheet(float absolute, float relative);
     void force(Command cmd, Buffer x, Buffer destination);
     void indirect(Command cmd, const char *name, std::initializer_list<Buffer> buffers);
 
@@ -41,8 +46,10 @@ class ClothSolver {
     // Candidate and its history are private until the world's acceptance decision.
     void prepare(Command cmd, bool numerical, float absRms = 1.e-3f, float relRms = .03f);
     void commit(Command cmd);
+    // Synchronous standalone step on an idle queue. Coupled worlds use prepare/commit.
+    bool advance(id<MTLCommandQueue> queue, bool numerical, float absolute, float relative);
     unsigned repairSweeps = 12, learnedIterations = 1;
-    bool newtonEnabled = true, vertexOnly = false;
+    bool newtonEnabled = true, vertexOnly = false, newtonFirst = false, assembled = false;
     void budget(unsigned iterations) {
         if (!iterations || iterations > 128)
             throw std::runtime_error("Invalid iteration budget");

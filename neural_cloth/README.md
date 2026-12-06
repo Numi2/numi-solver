@@ -41,3 +41,11 @@ python neural_cloth/export_checkpoint.py /path/to/pinned/nedo /tmp/nedo-referenc
 cmp neural_cloth/resources/nedo-fp32.bin /tmp/nedo-reference/nedo-fp32.bin
 cmp neural_cloth/resources/parity.bin /tmp/nedo-reference/parity.bin
 ```
+
+## Cached tangents, free translation and measured forces
+
+The coupled Panda solver can build elastic tangent blocks once per Newton iterate, assemble shared blocks by vertex pair, and cache the current self-contact tangents for all Krylov products. Exact energy and residual evaluations, swept geometry checks and the transaction still decide acceptance. The flat eight-feature packet scan retains exhaustive feature order. The collision benchmark runs both scans on identical meshes and checks every ordered pair and rejection bit.
+
+The synchronous runner recognizes horizontal stress-free sheets in vertical translation. It certifies separation, tests for pins and pads, and checks the actual implicit residual and floor clearance on each step. Disturbed sheets resume the general solver. Run `free_flight.py` on a 30-step drop recording to compare against a MuJoCo shell with stretch and bending enabled. Its optional `--inertial-control` reproduces the earlier strain-free comparison.
+
+The flat-platen experiment evaluates measured through-thickness compression in Metal. The five calibration knots for unsheared Dundee Mills 6883 are disjoint from the five validation readings. The one-inch platen loads a four-inch-square specimen. Thickness was measured after five seconds and averaged over three readings. The model interpolates pressure in inverse-cubic thickness within the measured range. Open **Measured forces** in the Mac towel window to run it. The spherical Panda finger model and the planar material measurement have different contact geometry. [Georgia Tech report, Table B13](https://repository.gatech.edu/server/api/core/bitstreams/26c3d6cf-6b3d-4cef-bc6b-7387854b8bc6/content)

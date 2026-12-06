@@ -1,0 +1,90 @@
+// Element tangents are constant throughout a single Newton linear solve.
+// Reuse them across every Krylov product, then rebuild at the next iterate.
+inline Variation elementVariation(Element e,bool triangle,thread float3* x,thread float3* old,
+                                   device const PadMotion* pads,constant Config& c){
+    auto v=triangle?membrane(e,x[0],x[1],x[2]):bending(e,x[0],x[1],x[2],x[3]);
+    if(triangle)for(uint p=0;p<2;++p){
+        auto t=padTerm(pads[p],x,old,c);
+        for(uint k=0;k<3;++k)v.g[k]-=t.nowWeights[k+1]*t.normalForce+t.oldWeights[k+1]*t.frictionForce;
+    }
+    return v;
+}
+kernel void cloth_tangent_build(device const float4* x [[buffer(0)]],device const float4* old [[buffer(1)]],
+        device const Element* elements [[buffer(2)]],device const PadMotion* pads [[buffer(3)]],
+        device float4* matrix [[buffer(4)]],device const NewtonState* state [[buffer(5)]],constant Config& c [[buffer(6)]],
+        uint tid [[thread_position_in_grid]]){
+    if(!state->run)return;
+    uint j=tid/12,col=tid%12,cornerIndex=col/3,axis=col%3;
+    bool tri=j<c.counts.y;uint n=tri?3:4;
+    if(cornerIndex>=n)return;
+    Element e=elements[j];float3 a[4],b[4],was[4];
+    for(uint k=0;k<n;++k){a[k]=b[k]=x[e.nodes[k]].xyz;was[k]=old[e.nodes[k]].xyz;}
+    float eps=2.e-5f;
+    a[cornerIndex][axis]+=eps;b[cornerIndex][axis]-=eps;
+    auto plus=elementVariation(e,tri,a,was,pads,c),minus=elementVariation(e,tri,b,was,pads,c);
+    float span=a[cornerIndex][axis]-b[cornerIndex][axis];
+    for(uint k=0;k<n;++k)matrix[j*48+k*12+col]=float4((plus.g[k]-minus.g[k])/span,0);
+}
+kernel void cloth_tangent_rows(device const float4* elements [[buffer(0)]],device const uint* offsets [[buffer(1)]],
+        device const uint* pieces [[buffer(2)]],device float4* matrix [[buffer(3)]],device const NewtonState* s [[buffer(4)]],
+        uint tid [[thread_position_in_grid]]){
+    if(!s->run)return;
+    uint block=tid/3,col=tid%3;float3 sum=0;
+    for(uint k=offsets[block];k<offsets[block+1];++k)sum+=elements[pieces[k]*3+col].xyz;
+    matrix[tid]=float4(sum,0);
+}
+// Contact derivatives change at an active-set transition. Refresh them from
+// the accepted Newton iterate, and reuse all three columns inside CG.
+kernel void cloth_tangent_contacts(device const float4* x [[buffer(0)]],device const float4* old [[buffer(1)]],
+        device const Pair* pairs [[buffer(2)]],device const uint* slots [[buffer(3)]],device const uint* total [[buffer(4)]],
+        device PairResult* blocks [[buffer(5)]],device const NewtonState* s [[buffer(6)]],constant Config& c [[buffer(7)]],
+        uint i [[thread_position_in_grid]]){
+    if(!s->run||i>=total[0])return;
+    Pair a=pairs[slots[i]];PairResult h={};
+    float3 n=a.normalPrior.xyz,d=0;
+    for(uint q=0;q<4;++q)d+=a.weights[q]*(x[a.nodes[q]].xyz-old[a.nodes[q]].xyz);
+    float kn=a.strength*c.material.z;
+    float normal=a.normalPrior.w+dot(n,d)<c.material.y?kn:0;
+    float friction=c.material.w*kn*max(0.f,c.material.y-a.normalPrior.w);
+    if(normal||friction){
+        float3 t=d-n*dot(n,d);float sm=sqrt(dot(t,t)+c.world.w*c.world.w);
+        float3x3 nn=float3x3(n*n.x,n*n.y,n*n.z);
+        float3x3 tangent=float3x3(1.f)-nn-float3x3(t*t.x,t*t.y,t*t.z)/(sm*sm);
+        float3x3 K=normal*nn+(friction/sm)*tangent;
+        h={float4(K[0],0),float4(K[1],0),float4(K[2],0),float4(1,0,0,0)};
+    }
+    blocks[i]=h;
+}
+kernel void cloth_tangent_apply(device const float4* x [[buffer(0)]],device const float4* old [[buffer(1)]],
+        device const uint* neighbours [[buffer(2)]],device const uint* offsets [[buffer(3)]],device const PairResult* blocks [[buffer(4)]],
+        device const Pair* pairs [[buffer(5)]],device const uint* slots [[buffer(6)]],device const uint* incidence [[buffer(7)]],
+        device const uint* degrees [[buffer(8)]],device const uint* pins [[buffer(9)]],device const Krylov* cg [[buffer(10)]],
+        device const float4* matrix [[buffer(11)]],device const NewtonState* s [[buffer(12)]],device float4* product [[buffer(13)]],
+        device const float4* g [[buffer(14)]],constant Config& c [[buffer(15)]],uint tid [[thread_position_in_grid]],uint lane [[thread_index_in_simdgroup]]){
+    uint i=tid/32;if(i>=c.counts.x||!s->active)return;
+    float3 hp=0;
+    if(lane==0){
+        float3 p=cg[i].p.xyz,d=x[i].xyz-old[i].xyz;
+        hp=old[i].w/(c.material.x*c.material.x)*p;
+        if(x[i].z<c.world.x+c.material.y)hp.z+=c.material.z*p.z;
+        float load=c.material.z*max(0.f,c.material.y+c.world.x-old[i].z);
+        float2 t=d.xy;float sm=sqrt(dot(t,t)+c.world.w*c.world.w);
+        hp.xy+=c.material.w*load/sm*(p.xy-t*(dot(t,p.xy)/(sm*sm)));
+    }
+    for(uint k=offsets[i]+lane;k<offsets[i+1];k+=32){
+        float3 p=cg[neighbours[k]].p.xyz;
+        hp+=matrix[3*k].xyz*p.x+matrix[3*k+1].xyz*p.y+matrix[3*k+2].xyz*p.z;
+    }
+    for(uint k=lane;k<degrees[i];k+=32){
+        uint key=incidence[i*c.limits.y+k],corner=key%4;auto h=blocks[key/4];
+        if(!h.slipWeights.x)continue;
+        Pair a=pairs[slots[key/4]];float3 p=0;
+        for(uint q=0;q<4;++q)p+=a.weights[q]*cg[a.nodes[q]].p.xyz;
+        hp+=a.weights[corner]*(h.grad.xyz*p.x+h.weights.xyz*p.y+h.slip.xyz*p.z);
+    }
+    hp=simd_sum(hp);
+    if(lane==0){
+        if(x[i].z<=c.world.x+1.2e-6f && g[i].z==0)hp.z=0;
+        product[i]=float4(pins[i]?float3(0):hp,0);
+    }
+}

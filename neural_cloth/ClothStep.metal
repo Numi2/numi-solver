@@ -1,4 +1,5 @@
 #include "ContactTerms.metalh"
+#include "PileCompression.h"
 using namespace metal;
 using namespace nccloth;
 
@@ -11,17 +12,39 @@ inline Stencil stencil(bool vt,uint4 ids,device const float4* x){
     return vt?vertexTriangle(x[ids.x].xyz,x[ids.y].xyz,x[ids.z].xyz,x[ids.w].xyz):
               edgeEdge(x[ids.x].xyz,x[ids.y].xyz,x[ids.z].xyz,x[ids.w].xyz);
 }
+// Flat packets retain mesh feature order. No sorting, hash table, or tree traversal.
+kernel void cloth_packet_bounds(device const float4* x [[buffer(0)]],device const Element* elements [[buffer(1)]],
+        device const uint2* edges [[buffer(2)]],device float4* boxes [[buffer(3)]],
+        constant Config& c [[buffer(4)]],uint packet [[thread_position_in_grid]]){
+    uint triangles=(c.counts.y+packetWidth-1)/packetWidth;
+    bool face=packet<triangles;
+    uint start=(face?packet:packet-triangles)*packetWidth,limit=min(start+packetWidth,face?c.counts.y:c.counts.z);
+    float3 lo=INFINITY,hi=-INFINITY;
+    for(uint i=start;i<limit;++i){
+        uint3 ids=face?elements[i].nodes.xyz:edges[i].xyy;
+        float3 a=x[ids.x].xyz,b=x[ids.y].xyz,d=x[ids.z].xyz;
+        lo=min(lo,min(a,min(b,d)));hi=max(hi,max(a,max(b,d)));
+    }
+    boxes[2*packet]=float4(lo,0);boxes[2*packet+1]=float4(hi,0);
+}
 kernel void cloth_pairs(device const float4* x [[buffer(0)]],device const Element* elems [[buffer(1)]],
                         device const uint2* edges [[buffer(2)]],device Pair* pairs [[buffer(3)]],
                         device uint* counts [[buffer(4)]],device atomic_uint* status [[buffer(5)]],
-                        constant Config& cfg [[buffer(6)]],uint row [[thread_position_in_grid]]){
+                        device const float4* boxes [[buffer(6)]],constant Config& cfg [[buffer(7)]],uint row [[thread_position_in_grid]]){
     uint n=cfg.counts.x, found=0;bool vt=row<n;
     uint2 a=vt?uint2(row):edges[row-n];
     float3 a0=x[a.x].xyz,a1=x[a.y].xyz,lo=min(a0,a1),hi=max(a0,a1);
     if(vt && (!all(isfinite(x[row])) || x[row].z<cfg.world.x))fail(status,InitialIntersection);
     float margin=2*cfg.world.z+cfg.material.y+1.e-6f;
     uint first=vt?0:row-n+1, last=vt?cfg.counts.y:cfg.counts.z;
+    uint facePackets=(cfg.counts.y+packetWidth-1)/packetWidth;
     for(uint j=first;j<last;++j){
+        if(cfg.limits.w==0 && (j==first || j%packetWidth==0)){
+            uint packet=(vt?0:facePackets)+j/packetWidth;
+            if(!nearBox(lo,hi,boxes[2*packet].xyz,boxes[2*packet+1].xyz,margin)){
+                j=(j/packetWidth+1)*packetWidth-1;continue;
+            }
+        }
         uint3 b;
         if(vt)b=elems[j].nodes.xyz;
         else{uint2 e=edges[j];b=uint3(e,e.y);}
@@ -33,10 +56,18 @@ kernel void cloth_pairs(device const float4* x [[buffer(0)]],device const Elemen
         if(!isfinite(dist)||dist<1.e-7f){fail(status,InitialIntersection);continue;}
         if(dist>margin)continue;
         if(found>=cfg.limits.x){fail(status,PairOverflow);break;}
-        pairs[row*cfg.limits.x+found++].nodes=ids;
+        pairs[row*cfg.limits.x+found++]=contactFrame(vt,ids,st,dist,x);
     }
     // VT/EE distances can both be positive when an edge already pierces a face.
     if(!vt)for(uint j=0;j<cfg.counts.y;++j){
+        if(cfg.limits.w==0 && j%packetWidth==0){
+            uint packet=j/packetWidth;
+            // Expand for the reconstructed triangle endpoints used by the exact piercing test.
+            float scale=max(1.f,max(length(boxes[2*packet].xyz),length(boxes[2*packet+1].xyz)));
+            if(!nearBox(lo,hi,boxes[2*packet].xyz,boxes[2*packet+1].xyz,1.e-7f+4.f*FLT_EPSILON*scale)){
+                j+=packetWidth-1;continue;
+            }
+        }
         uint3 face=elems[j].nodes.xyz;
         if(any(face==a.x)||any(face==a.y))continue;
         float3 b=x[face.x].xyz,e=x[face.y].xyz-b,f=x[face.z].xyz-b;
@@ -75,11 +106,11 @@ kernel void cloth_pair_force(device const float4* x [[buffer(0)]],device const f
                              uint i [[thread_position_in_grid]]){
     if(i>=total[0])return;
     uint slot=slots[i];uint4 ids=pairs[slot].nodes;bool vt=slot/c.limits.x<c.counts.x;
-    auto s=stencil(vt,ids,x);auto ref=stencil(vt,ids,old);
-    float dist=length(s.difference), prior=length(ref.difference);
+    auto s=stencil(vt,ids,x);
+    float dist=length(s.difference), prior=pairs[slot].normalPrior.w;
     if(!(dist>1.e-8f && prior>1.e-8f)){fail(status,InitialIntersection);out[i]=PairResult{};return;}
     float3 cur[4],was[4];for(uint j=0;j<4;++j){cur[j]=x[ids[j]].xyz;was[j]=old[ids[j]].xyz;}
-    out[i]=selfTerm(vt,cur,was,c);
+    out[i]=selfTerm(pairs[slot],cur,was,c);
 }
 kernel void cloth_elements(device const float4* x [[buffer(0)]], device const Element* elements [[buffer(1)]],
                            device float4* parts [[buffer(2)]],device atomic_uint* status [[buffer(3)]],
@@ -160,6 +191,9 @@ kernel void cloth_self_sweep(device const float4* old [[buffer(0)]],device const
     float3 p[4],d[4];for(uint k=0;k<4;++k){p[k]=old[v[k]].xyz;d[k]=x[v[k]].xyz-p[k];}
     float speed=0;uint split=vt?1:2;
     for(uint a=0;a<split;++a)for(uint b=split;b<4;++b)speed=max(speed,length(d[a]-d[b]));
+    // Relative endpoint velocity bounds the motion of every barycentric pair.
+    // If it cannot consume the starting gap, the full linear sweep is certified.
+    if(pairs[slot].normalPrior.w > speed+2.e-7f)return;
     float t=0;for(uint k=0;k<64;++k){
         float3 a=p[0]+t*d[0],b=p[1]+t*d[1],c=p[2]+t*d[2],e=p[3]+t*d[3];
         Stencil st=vt?vertexTriangle(a,b,c,e):edgeEdge(a,b,c,e);
@@ -169,4 +203,12 @@ kernel void cloth_self_sweep(device const float4* old [[buffer(0)]],device const
         t+=.9f*gap/speed;
     }
     fail(status,256);
+}
+
+kernel void cloth_platen_load(device const float2* knots [[buffer(0)]],device const float* gap [[buffer(1)]],
+        device float* load [[buffer(2)]],constant float2& spec [[buffer(3)]],uint i [[thread_position_in_grid]]){
+    uint k=1;
+    while(k+1<uint(spec.x) && gap[i]<knots[k].x)++k;
+    float2 a=knots[k-1],b=knots[k];
+    load[i]=spec.y*pilePressure(gap[i],a.x,a.y,b.x,b.y);
 }

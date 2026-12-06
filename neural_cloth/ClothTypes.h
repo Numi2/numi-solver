@@ -1,9 +1,10 @@
 #pragma once
 #include "Closest.h"
 namespace nccloth {
+enum : unsigned { packetWidth = 8 };
 struct Config {
     U counts;   // vertices, triangles, edges, all elastic elements
-    U limits;   // pairs per query, incidence per vertex, iterations, reserved
+    U limits;   // pairs per query, incidence per vertex, iterations, exhaustive reference scan
     Q material; // time step, cloth skin, contact stiffness N/m, friction
     Q world;    // plane height, gravity z, trust radius per step, friction smoothing m
 };
@@ -16,6 +17,8 @@ struct PadResult {
 }; // wrench on the rigid body at its origin
 struct Pair {
     U nodes;
+    Q weights, normalPrior;
+    float strength;
 }; // query row determines VT or EE
 struct PairResult {
     Q grad;
