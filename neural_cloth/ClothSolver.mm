@@ -140,7 +140,17 @@ void ClothSolver::force(Command cmd, Buffer x, Buffer dst) {
                 &config_, sizeof(config_));
     gpu_.encode(cmd, "cloth_stats", 32, {dst, iter_, net_.pins}, &n_, 4, 32);
 }
-void ClothSolver::prepare(Command cmd, bool numerical, float absRms, float relRms) {
+Buffer ClothSolver::prepareContacts(Command cmd) {
+    if (assembled) allocateTangent();
+    auto receipt = gpu_.allocate(status_.length);
+    auto clear = [cmd blitCommandEncoder];
+    [clear fillBuffer:status_ range:NSMakeRange(0, status_.length) value:0];
+    [clear endEncoding];
+    buildPairs(cmd);
+    copy(cmd, {{status_, receipt}});
+    return receipt;
+}
+void ClothSolver::prepare(Command cmd, bool numerical, float absRms, float relRms, Buffer preparedContactStatus) {
     if (!std::isfinite(absRms) || !std::isfinite(relRms) || absRms < 0 || relRms < 0)
         throw std::runtime_error("Invalid residual tolerance");
     auto clear = [cmd blitCommandEncoder];
@@ -151,7 +161,8 @@ void ClothSolver::prepare(Command cmd, bool numerical, float absRms, float relRm
                {hist_.gradient, nextHist_.gradient},
                {hist_.applied, nextHist_.applied},
                {hist_.logScale, nextHist_.logScale}});
-    buildPairs(cmd);
+    if (preparedContactStatus) copy(cmd, {{preparedContactStatus, status_}});
+    else buildPairs(cmd);
     gpu_.encode(cmd, "cloth_predict", n_, {velocity, choice_}, &config_, sizeof(config_));
     gpu_.encode(cmd, "cloth_bound", n_, {candidate, positions, choice_, delta_, net_.pins, status_}, &config_,
                 sizeof(config_));

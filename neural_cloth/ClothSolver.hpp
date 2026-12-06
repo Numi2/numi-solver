@@ -44,7 +44,11 @@ class ClothSolver {
     ClothSolver(Device &gpu, const Mesh &m, const std::string &weights, unsigned iterations, float dt,
                 unsigned pairsPerQuery = 96);
     // Candidate and its history are private until the world's acceptance decision.
-    void prepare(Command cmd, bool numerical, float absRms = 1.e-3f, float relRms = .03f);
+    // Build the collision graph for the current positions without stepping. Its status
+    // must be consumed by the next prepare on the same geometry after this command completes.
+    Buffer prepareContacts(Command cmd);
+    void prepare(Command cmd, bool numerical, float absRms = 1.e-3f, float relRms = .03f,
+                 Buffer preparedContactStatus = nil);
     void commit(Command cmd);
     // Synchronous standalone step on an idle queue. Coupled worlds use prepare/commit.
     bool advance(id<MTLCommandQueue> queue, bool numerical, float absolute, float relative);
