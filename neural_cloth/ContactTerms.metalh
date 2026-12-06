@@ -1,0 +1,49 @@
+#pragma once
+#include "ClothTypes.h"
+namespace nccloth {
+using namespace metal;
+struct PadTerm {float3 normalForce,frictionForce,normalPoint,frictionPoint;float4 nowWeights,oldWeights;float energy;};
+inline PadTerm padTerm(PadMotion p,thread const float3* x,thread const float3* old,constant Config& c){
+    PadTerm v={};if(!p.properties.z)return v;
+    float radius=max(p.start.w,p.end.w)+(p.properties.w>0?p.properties.w:c.material.y);
+    bool farNow=any(p.end.xyz<min(x[0],min(x[1],x[2]))-radius)||any(p.end.xyz>max(x[0],max(x[1],x[2]))+radius);
+    bool farOld=any(p.start.xyz<min(old[0],min(old[1],old[2]))-radius)||any(p.start.xyz>max(old[0],max(old[1],old[2]))+radius);
+    if(farNow&&farOld)return v;
+    auto now=vertexTriangle(p.end.xyz,x[0],x[1],x[2]),was=vertexTriangle(p.start.xyz,old[0],old[1],old[2]);
+    float dist=length(now.difference),prior=length(was.difference),skin=p.properties.w>0?p.properties.w:c.material.y;
+    float penetration=max(0.f,p.end.w+skin-dist),load=p.properties.y*penetration;
+    float load0=p.properties.y*max(0.f,p.start.w+skin-prior);
+    if(load==0 && load0==0)return v;
+    float3 motion=p.end.xyz-p.start.xyz;for(uint a=0;a<3;++a)motion+=was.weights[a+1]*(x[a]-old[a]);
+    float3 n=was.difference/max(prior,1.e-12f),slip=motion-n*dot(n,motion);
+    float smooth=sqrt(dot(slip,slip)+c.world.w*c.world.w);
+    v.normalForce=load*now.difference/max(dist,1.e-12f);v.frictionForce=-p.properties.x*load0*slip/smooth;
+    v.energy=.5f*load*penetration+p.properties.x*load0*(smooth-c.world.w);
+    v.nowWeights=now.weights;v.oldWeights=was.weights;v.normalPoint=p.end.xyz-now.difference;
+    for(uint a=0;a<3;++a)v.frictionPoint-=was.weights[a+1]*x[a];return v;
+}
+inline PairResult selfTerm(bool vt,thread const float3* x,thread const float3* old,constant Config& c){
+    // Lag the material contact stencil and normal for this implicit substep.
+    // The unilateral law is quadratic in the signed normal separation. Geometry
+    // is refreshed at every accepted substep and checked continuously before commit.
+    auto r=vt?vertexTriangle(old[0],old[1],old[2],old[3]):edgeEdge(old[0],old[1],old[2],old[3]);
+    float prior=length(r.difference);float3 n=r.difference/max(prior,1.e-12f),d=0;
+    for(uint k=0;k<4;++k)d+=r.weights[k]*(x[k]-old[k]);
+    float dist=prior+dot(n,d);
+    // Endpoint and parallel EE contacts duplicate the neighboring vertex/face terms.
+    // Fade their energy using the accepted geometry; the swept check keeps every pair.
+    float weight=1;
+    if(!vt){
+        float3 a=old[1]-old[0],b=old[3]-old[2],n=cross(a,b);
+        float angle=dot(n,n)/max(1.e-24f,dot(a,a)*dot(b,b));
+        float interior=min(min(r.weights.x,r.weights.y),min(-r.weights.z,-r.weights.w));
+        weight=smoothstep(0.f,.001f,angle)*smoothstep(0.f,.04f,interior);
+    }
+    float penetration=max(0.f,c.material.y-dist),load=weight*c.material.z*penetration;
+    float load0=weight*c.material.z*max(0.f,c.material.y-prior);
+    float3 tangent=d-n*dot(n,d);
+    float sm=sqrt(dot(tangent,tangent)+c.world.w*c.world.w);
+    return {float4(-load*n,.5f*load*penetration),r.weights,
+        float4(c.material.w*load0*tangent/sm,c.material.w*load0*(sm-c.world.w)),r.weights};
+}
+}

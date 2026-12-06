@@ -1,0 +1,172 @@
+#include "ContactTerms.metalh"
+using namespace metal;
+using namespace nccloth;
+
+enum { BadElement=1, PairOverflow=2, IncidenceOverflow=4, InitialIntersection=8, BadStep=16 };
+inline void fail(device atomic_uint* status,uint reason){atomic_fetch_or_explicit(status,reason,memory_order_relaxed);}
+inline bool nearBox(float3 la,float3 ha,float3 lb,float3 hb,float margin){
+    return all(la<=hb+margin) && all(lb<=ha+margin);
+}
+inline Stencil stencil(bool vt,uint4 ids,device const float4* x){
+    return vt?vertexTriangle(x[ids.x].xyz,x[ids.y].xyz,x[ids.z].xyz,x[ids.w].xyz):
+              edgeEdge(x[ids.x].xyz,x[ids.y].xyz,x[ids.z].xyz,x[ids.w].xyz);
+}
+kernel void cloth_pairs(device const float4* x [[buffer(0)]],device const Element* elems [[buffer(1)]],
+                        device const uint2* edges [[buffer(2)]],device Pair* pairs [[buffer(3)]],
+                        device uint* counts [[buffer(4)]],device atomic_uint* status [[buffer(5)]],
+                        constant Config& cfg [[buffer(6)]],uint row [[thread_position_in_grid]]){
+    uint n=cfg.counts.x, found=0;bool vt=row<n;
+    uint2 a=vt?uint2(row):edges[row-n];
+    float3 a0=x[a.x].xyz,a1=x[a.y].xyz,lo=min(a0,a1),hi=max(a0,a1);
+    if(vt && (!all(isfinite(x[row])) || x[row].z<cfg.world.x))fail(status,InitialIntersection);
+    float margin=2*cfg.world.z+cfg.material.y+1.e-6f;
+    uint first=vt?0:row-n+1, last=vt?cfg.counts.y:cfg.counts.z;
+    for(uint j=first;j<last;++j){
+        uint3 b;
+        if(vt)b=elems[j].nodes.xyz;
+        else{uint2 e=edges[j];b=uint3(e,e.y);}
+        if(any(b==a.x)||any(b==a.y))continue;
+        float3 b0=x[b.x].xyz,b1=x[b.y].xyz,b2=x[b.z].xyz;
+        if(!nearBox(lo,hi,min(b0,min(b1,b2)),max(b0,max(b1,b2)),margin))continue;
+        uint4 ids=vt?uint4(row,b):uint4(a,b.xy);
+        auto st=stencil(vt,ids,x);float dist=length(st.difference);
+        if(!isfinite(dist)||dist<1.e-7f){fail(status,InitialIntersection);continue;}
+        if(dist>margin)continue;
+        if(found>=cfg.limits.x){fail(status,PairOverflow);break;}
+        pairs[row*cfg.limits.x+found++].nodes=ids;
+    }
+    // VT/EE distances can both be positive when an edge already pierces a face.
+    if(!vt)for(uint j=0;j<cfg.counts.y;++j){
+        uint3 face=elems[j].nodes.xyz;
+        if(any(face==a.x)||any(face==a.y))continue;
+        float3 b=x[face.x].xyz,e=x[face.y].xyz-b,f=x[face.z].xyz-b;
+        if(!nearBox(lo,hi,min(b,min(b+e,b+f)),max(b,max(b+e,b+f)),1.e-7f))continue;
+        float3 normal=cross(e,f);float d0=dot(a0-b,normal),d1=dot(a1-b,normal);
+        if((d0>0 && d1>0)||(d0<0 && d1<0)||d0==d1)continue;
+        float3 hit=a0+(d0/(d0-d1))*(a1-a0);
+        auto closest=vertexTriangle(hit,b,b+e,b+f);
+        if(dot(closest.difference,closest.difference)<1.e-14f)fail(status,InitialIntersection);
+    }
+    counts[row]=found;
+}
+// Compact active pairs in stable query/feature order. The incidence lists are
+// filled serially in this same order to keep the contact sums reproducible.
+kernel void cloth_incidence(device const Pair* rows [[buffer(0)]],device const uint* counts [[buffer(1)]],
+                            device uint* slots [[buffer(2)]],device uint* incidence [[buffer(3)]],
+                            device uint* degrees [[buffer(4)]],device uint* count [[buffer(5)]],
+                            device atomic_uint* status [[buffer(6)]],constant Config& c [[buffer(7)]],
+                            uint tid [[thread_position_in_grid]]){
+    for(uint v=0;v<c.counts.x;++v)degrees[v]=0;
+    uint total=0;
+    for(uint r=0;r<c.counts.x+c.counts.z;++r)for(uint j=0;j<counts[r];++j){
+        uint slot=r*c.limits.x+j; slots[total]=slot; uint4 ids=rows[slot].nodes;
+        for(uint k=0;k<4;++k){uint v=ids[k];uint d=degrees[v];
+            if(d<c.limits.y){incidence[v*c.limits.y+d]=4*total+k;degrees[v]=d+1;}
+            else fail(status,IncidenceOverflow);
+        }++total;
+    }
+    count[0]=total;
+    count[1]=(total+63)/64;count[2]=1;count[3]=1;
+}
+kernel void cloth_pair_force(device const float4* x [[buffer(0)]],device const float4* old [[buffer(1)]],
+                             device const Pair* pairs [[buffer(2)]],device const uint* slots [[buffer(3)]],
+                             device const uint* total [[buffer(4)]],device PairResult* out [[buffer(5)]],
+                             device atomic_uint* status [[buffer(6)]],constant Config& c [[buffer(7)]],
+                             uint i [[thread_position_in_grid]]){
+    if(i>=total[0])return;
+    uint slot=slots[i];uint4 ids=pairs[slot].nodes;bool vt=slot/c.limits.x<c.counts.x;
+    auto s=stencil(vt,ids,x);auto ref=stencil(vt,ids,old);
+    float dist=length(s.difference), prior=length(ref.difference);
+    if(!(dist>1.e-8f && prior>1.e-8f)){fail(status,InitialIntersection);out[i]=PairResult{};return;}
+    float3 cur[4],was[4];for(uint j=0;j<4;++j){cur[j]=x[ids[j]].xyz;was[j]=old[ids[j]].xyz;}
+    out[i]=selfTerm(vt,cur,was,c);
+}
+kernel void cloth_elements(device const float4* x [[buffer(0)]], device const Element* elements [[buffer(1)]],
+                           device float4* parts [[buffer(2)]],device atomic_uint* status [[buffer(3)]],
+                           constant Config& c [[buffer(4)]],uint i [[thread_position_in_grid]]){
+    Element e=elements[i];uint4 ids=e.nodes;
+    Variation v=i<c.counts.y?membrane(e,x[ids.x].xyz,x[ids.y].xyz,x[ids.z].xyz):
+                      bending(e,x[ids.x].xyz,x[ids.y].xyz,x[ids.z].xyz,x[ids.w].xyz);
+    if(!v.valid || !isfinite(v.energy))fail(status,BadElement);
+    for(uint j=0;j<4;++j)parts[4*i+j]=float4(v.g[j],j==0?v.energy:0);
+}
+kernel void cloth_gradient(device const float4* x [[buffer(0)]],device const float4* old [[buffer(1)]],
+                           device const float4* vel [[buffer(2)]],device const float4* parts [[buffer(3)]],
+                           device const uint* offsets [[buffer(4)]],device const uint* entries [[buffer(5)]],
+                           device const uint* degrees [[buffer(6)]],device const uint* incidence [[buffer(7)]],
+                           device const PairResult* pairs [[buffer(8)]],device float4* gradient [[buffer(9)]],
+                           device const uint* pins [[buffer(10)]],device const float4* padParts [[buffer(11)]],constant Config& c [[buffer(12)]],
+                           uint i [[thread_position_in_grid]]){
+    float dt=c.material.x,m=old[i].w;float3 d=x[i].xyz-old[i].xyz-dt*vel[i].xyz;
+    float3 g=m*d/(dt*dt)-float3(0,0,m*c.world.y);
+    float energy=.5f*m*dot(d,d)/(dt*dt)-m*c.world.y*(x[i].z-old[i].z);
+    float gap=x[i].z-c.world.x,oldLoad=c.material.z*max(0.f,c.material.y-(old[i].z-c.world.x));
+    auto floor=contact(x[i].xyz,old[i].xyz,float3(0,0,1),gap,c.material.y,c.material.z,c.material.w,oldLoad,c.world.w,float3(0));
+    g+=floor.grad;energy+=floor.energy;
+    for(uint j=offsets[i];j<offsets[i+1];++j){uint key=entries[j];float4 p=parts[key];
+        if(key/4<c.counts.y){uint k=6*(key/4)+key%4;p+=padParts[k]+padParts[k+3];}
+        g+=p.xyz;energy+=p.w;}
+    for(uint j=0;j<degrees[i];++j){uint key=incidence[i*c.limits.y+j];auto p=pairs[key/4];uint k=key%4;
+        g+=p.weights[k]*p.grad.xyz+p.slipWeights[k]*p.slip.xyz;if(k==0)energy+=p.grad.w+p.slip.w;}
+    // Project the residual onto the feasible tangent cone at the hard table.
+    // A positive derivative at the lower bound is balanced by the normal reaction.
+    if(x[i].z<=c.world.x+1.2e-6f && g.z>0)g.z=0;
+    gradient[i]=float4(pins[i]?float3(0):g,energy);
+}
+// A closest-feature separating plane at the origin of a proposal separates
+// the entire pair. Limit every endpoint's projected motion over the segment.
+kernel void cloth_pair_limit(device const float4* x [[buffer(0)]],device const float4* delta [[buffer(1)]],
+                             device const Pair* pairs [[buffer(2)]],device const uint* slots [[buffer(3)]],
+                             device const uint* total [[buffer(4)]],device atomic_uint* fraction [[buffer(5)]],
+                             constant Config& c [[buffer(6)]],uint i [[thread_position_in_grid]]){
+    if(i>=total[0])return;uint slot=slots[i];bool vt=slot/c.limits.x<c.counts.x;uint4 ids=pairs[slot].nodes;
+    auto st=stencil(vt,ids,x);float dist=length(st.difference);
+    if(!(dist>1.e-8f)){atomic_fetch_min_explicit(fraction,0u,memory_order_relaxed);return;}
+    float3 normal=st.difference/dist;uint split=vt?1:2;float alpha=1;
+    for(uint a=0;a<split;++a)for(uint b=split;b<4;++b){
+        float closing=dot(delta[ids[b]].xyz-delta[ids[a]].xyz,normal);
+        if(closing>0){float gap=dot(x[ids[a]].xyz-x[ids[b]].xyz,normal);alpha=min(alpha,.9f*max(0.f,gap-1.e-7f)/closing);}
+    }
+    atomic_fetch_min_explicit(fraction,as_type<uint>(alpha),memory_order_relaxed);
+}
+kernel void cloth_bound(device const float4* x [[buffer(0)]],device const float4* old [[buffer(1)]],
+                        device const float4* input [[buffer(2)]],device float4* delta [[buffer(3)]],
+                        device const uint* pins [[buffer(4)]],device atomic_uint* status [[buffer(5)]],
+                        constant Config& c [[buffer(6)]],uint i [[thread_position_in_grid]]){
+    if(!all(isfinite(input[i].xyz))){fail(status,BadStep);delta[i]=0;return;}
+    float3 p=x[i].xyz+input[i].xyz,from=p-old[i].xyz;
+    float size=length(from);if(size>c.world.z)p=old[i].xyz+from*(c.world.z/size);
+    p.z=max(c.world.x+1.e-6f,p.z);
+    delta[i]=float4(pins[i]?float3(0):p-x[i].xyz,0);
+}
+kernel void cloth_apply(device float4* x [[buffer(0)]],device float4* delta [[buffer(1)]],
+                        device const uint* fraction [[buffer(2)]],uint i [[thread_position_in_grid]]){
+    float3 d=as_type<float>(fraction[0])*delta[i].xyz;
+    x[i].xyz+=d;delta[i]=float4(d,0);
+}
+kernel void cloth_one(device uint* output [[buffer(0)]],uint i [[thread_position_in_grid]]){output[0]=as_type<uint>(1.f);}
+kernel void cloth_jacobi(device const float4* g [[buffer(0)]],device const float4* old [[buffer(1)]],
+                         device const float* diagonal [[buffer(2)]],device float4* proposal [[buffer(3)]],
+                         constant Config& c [[buffer(4)]],uint i [[thread_position_in_grid]]){
+    proposal[i]=float4(-g[i].xyz/(old[i].w/(c.material.x*c.material.x)+diagonal[i]+c.material.z),0);
+}
+
+
+kernel void cloth_self_sweep(device const float4* old [[buffer(0)]],device const float4* x [[buffer(1)]],
+                          device const Pair* pairs [[buffer(2)]],device const uint* slots [[buffer(3)]],
+                          device const uint* total [[buffer(4)]],device atomic_uint* status [[buffer(5)]],
+                          constant Config& cfg [[buffer(6)]],uint i [[thread_position_in_grid]]){
+    if(i>=total[0])return;uint slot=slots[i];bool vt=slot/cfg.limits.x<cfg.counts.x;uint4 v=pairs[slot].nodes;
+    float3 p[4],d[4];for(uint k=0;k<4;++k){p[k]=old[v[k]].xyz;d[k]=x[v[k]].xyz-p[k];}
+    float speed=0;uint split=vt?1:2;
+    for(uint a=0;a<split;++a)for(uint b=split;b<4;++b)speed=max(speed,length(d[a]-d[b]));
+    float t=0;for(uint k=0;k<64;++k){
+        float3 a=p[0]+t*d[0],b=p[1]+t*d[1],c=p[2]+t*d[2],e=p[3]+t*d[3];
+        Stencil st=vt?vertexTriangle(a,b,c,e):edgeEdge(a,b,c,e);
+        float gap=length(st.difference)-1.e-7f;
+        if(!(gap>0))break;
+        if(gap>=(1-t)*speed)return;
+        t+=.9f*gap/speed;
+    }
+    fail(status,256);
+}

@@ -1,0 +1,37 @@
+#pragma once
+#include "ContactTerms.metalh"
+using namespace metal;
+using namespace nccloth;
+struct LocalObjective{
+    device const float4* x;device const float4* old;device const float4* vel;
+    device const Element* elements;device const uint* offsets;device const uint* entries;
+    device const PadMotion* pads;device const Pair* pairs;device const uint* slots;
+    device const uint* incidence;device const uint* degrees;
+};
+inline float4 localVariation(thread const LocalObjective& obj,uint i,float3 trial,constant Config& c,uint lane,bool shared=false){
+    float3 d=trial-obj.old[i].xyz-c.material.x*obj.vel[i].xyz;
+    float m=obj.old[i].w,k=m/(c.material.x*c.material.x);
+    float3 grad=k*d-float3(0,0,m*c.world.y);
+    float E=.5f*k*dot(d,d)-m*c.world.y*(trial.z-obj.old[i].z);
+    float load=c.material.z*max(0.f,c.material.y-(obj.old[i].z-c.world.x));
+    auto floor=contact(trial,obj.old[i].xyz,float3(0,0,1),trial.z-c.world.x,c.material.y,c.material.z,c.material.w,load,c.world.w,float3(0));
+    grad+=floor.grad;E+=floor.energy;
+    if(lane){grad=0;E=0;}
+    for(uint j=obj.offsets[i]+lane;j<obj.offsets[i+1];j+=32){
+        uint entry=obj.entries[j],idx=entry/4,corner=entry%4;auto e=obj.elements[idx];float3 x[4],old[4];
+        uint count=idx<c.counts.y?3:4;for(uint k=0;k<count;++k){uint v=e.nodes[k];x[k]=k==corner?trial:obj.x[v].xyz;old[k]=obj.old[v].xyz;}
+        auto term=count==3?membrane(e,x[0],x[1],x[2]):bending(e,x[0],x[1],x[2],x[3]);
+        if(!term.valid)E=NAN;grad+=term.g[corner];E+=term.energy*(shared?1.f/float(count):1.f);
+        if(count==3)for(uint pad=0;pad<2;++pad){
+            auto t=padTerm(obj.pads[pad],x,old,c);
+            grad-=t.nowWeights[corner+1]*t.normalForce+t.oldWeights[corner+1]*t.frictionForce;E+=t.energy*(shared?1.f/3.f:1.f);
+        }
+    }
+    for(uint j=lane;j<obj.degrees[i];j+=32){
+        uint key=obj.incidence[i*c.limits.y+j],corner=key%4,slot=obj.slots[key/4];auto nodes=obj.pairs[slot].nodes;
+        float3 x[4],old[4];for(uint k=0;k<4;++k){x[k]=k==corner?trial:obj.x[nodes[k]].xyz;old[k]=obj.old[nodes[k]].xyz;}
+        auto t=selfTerm(slot/c.limits.x<c.counts.x,x,old,c);
+        grad+=t.weights[corner]*t.grad.xyz+t.slipWeights[corner]*t.slip.xyz;E+=(t.grad.w+t.slip.w)*(shared?.25f:1.f);
+    }
+    return simd_sum(float4(grad,E));
+}

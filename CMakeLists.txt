@@ -1092,3 +1092,5 @@ install(
         numi-solver-articulated-zero-armature
     RUNTIME DESTINATION bin
 )
+
+add_subdirectory(neural_cloth)
