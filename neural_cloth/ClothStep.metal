@@ -25,7 +25,24 @@ kernel void cloth_packet_bounds(device const float4* x [[buffer(0)]],device cons
         float3 a=x[ids.x].xyz,b=x[ids.y].xyz,d=x[ids.z].xyz;
         lo=min(lo,min(a,min(b,d)));hi=max(hi,max(a,max(b,d)));
     }
-    boxes[2*packet]=float4(lo,0);boxes[2*packet+1]=float4(hi,0);
+    // The exact piercing check reconstructs triangle endpoints. Its rounding
+    // allowance depends only on this packet, so compute it once per step.
+    float scale=max(1.f,max(length(lo),length(hi)));
+    boxes[2*packet]=float4(lo,1.e-7f+4.f*FLT_EPSILON*scale);
+    boxes[2*packet+1]=float4(hi,0);
+}
+// Each lane tests one eight-feature packet. Surviving chunks are visited in
+// feature order so row compaction and overflow keep their original semantics.
+inline uint overlappingPackets(device const float4* boxes, uint offset, uint packet,
+                               uint packetCount, float3 lo, float3 hi, float margin,
+                               bool piercing, bool exhaustive, uint lane) {
+    bool hit=packet<packetCount;
+    if(hit && !exhaustive) {
+        float4 lower=boxes[2*(offset+packet)];
+        float3 upper=boxes[2*(offset+packet)+1].xyz;
+        hit=nearBox(lo,hi,lower.xyz,upper,piercing?lower.w:margin);
+    }
+    return simd_or(hit ? (1u<<lane) : 0u);
 }
 kernel void cloth_pairs(device const float4* x [[buffer(0)]],device const Element* elems [[buffer(1)]],
                         device const uint2* edges [[buffer(2)]],device Pair* pairs [[buffer(3)]],
@@ -40,57 +57,66 @@ kernel void cloth_pairs(device const float4* x [[buffer(0)]],device const Elemen
     uint first=vt?0:row-n+1, last=vt?cfg.counts.y:cfg.counts.z;
     uint facePackets=(cfg.counts.y+packetWidth-1)/packetWidth;
     // One SIMD group owns a query. A prefix sum preserves canonical feature order.
-    for(uint base=first; base<last; base+=32){
-        uint j=base+lane;
-        bool keep=false,invalid=false;
-        uint4 ids=0;
-        float dist=0;
-        Pair pair={};
-        do {
-            if(j>=last)break;
-            uint packet=(vt?0:facePackets)+j/packetWidth;
-            if(cfg.limits.w==0 && !nearBox(lo,hi,boxes[2*packet].xyz,boxes[2*packet+1].xyz,margin))break;
-            uint3 b;
-            if(vt)b=elems[j].nodes.xyz;
-            else{uint2 e=edges[j];b=uint3(e,e.y);}
-            if(any(b==a.x)||any(b==a.y))break;
-            float3 b0=x[b.x].xyz,b1=x[b.y].xyz,b2=x[b.z].xyz;
-            if(!nearBox(lo,hi,min(b0,min(b1,b2)),max(b0,max(b1,b2)),margin))break;
-            ids=vt?uint4(row,b):uint4(a,b.xy);
-            auto st=stencil(vt,ids,x);dist=length(st.difference);
-            if(!isfinite(dist)||dist<1.e-7f){invalid=true;break;}
-            if(dist>margin)break;
-            keep=true;
-            pair=contactFrame(vt,ids,st,dist,x);
-        }while(false);
-        uint pos=found+simd_prefix_exclusive_sum(uint(keep));
-        uint overflow=simd_min(keep && pos>=cfg.limits.x ? lane : 32u);
-        if(invalid && lane<overflow)fail(status,InitialIntersection);
-        if(keep){
-            if(pos<cfg.limits.x)pairs[row*cfg.limits.x+pos]=pair;
-            else fail(status,PairOverflow);
-        }
-        found=min(cfg.limits.x,found+simd_sum(uint(keep)));
-        if(overflow<32u)break;
-    }
-    if(!vt)for(uint j=lane;j<cfg.counts.y;j+=32){
-        if(cfg.limits.w==0){
-            uint packet=j/packetWidth;
-            // Expand for the reconstructed triangle endpoints used by the exact piercing test.
-            float scale=max(1.f,max(length(boxes[2*packet].xyz),length(boxes[2*packet+1].xyz)));
-            if(!nearBox(lo,hi,boxes[2*packet].xyz,boxes[2*packet+1].xyz,1.e-7f+4.f*FLT_EPSILON*scale)){
-                continue;
+    static_assert(packetWidth==8, "One SIMD group covers four cloth packets");
+    const uint lastPacket=(last+packetWidth-1)/packetWidth;
+    bool exhausted=false;
+    for(uint basePacket=first/packetWidth;basePacket<lastPacket && !exhausted;basePacket+=32) {
+        uint active=overlappingPackets(boxes,vt?0:facePackets,basePacket+lane,lastPacket,
+                                       lo,hi,margin,false,cfg.limits.w!=0,lane);
+        while(active) {
+            uint chunk=ctz(active)&~3u;
+            uint four=(active>>chunk)&15u;
+            active &= ~(15u<<chunk);
+            uint j=(basePacket+chunk)*packetWidth+lane;
+            bool keep=false,invalid=false;
+            uint4 ids=0;
+            float dist=0;
+            Pair pair={};
+            do {
+                if(j<first || j>=last || !(four&(1u<<(lane/packetWidth))))break;
+                uint3 b;
+                if(vt)b=elems[j].nodes.xyz;
+                else{uint2 e=edges[j];b=uint3(e,e.y);}
+                if(any(b==a.x)||any(b==a.y))break;
+                float3 b0=x[b.x].xyz,b1=x[b.y].xyz,b2=x[b.z].xyz;
+                if(!nearBox(lo,hi,min(b0,min(b1,b2)),max(b0,max(b1,b2)),margin))break;
+                ids=vt?uint4(row,b):uint4(a,b.xy);
+                auto st=stencil(vt,ids,x);dist=length(st.difference);
+                if(!isfinite(dist)||dist<1.e-7f){invalid=true;break;}
+                if(dist>margin)break;
+                keep=true;
+                pair=contactFrame(vt,ids,st,dist,x);
+            }while(false);
+            uint pos=found+simd_prefix_exclusive_sum(uint(keep));
+            uint overflow=simd_min(keep && pos>=cfg.limits.x ? lane : 32u);
+            if(invalid && lane<overflow)fail(status,InitialIntersection);
+            if(keep){
+                if(pos<cfg.limits.x)pairs[row*cfg.limits.x+pos]=pair;
+                else fail(status,PairOverflow);
             }
+            found=min(cfg.limits.x,found+simd_sum(uint(keep)));
+            if(overflow<32u){exhausted=true;break;}
         }
-        uint3 face=elems[j].nodes.xyz;
-        if(any(face==a.x)||any(face==a.y))continue;
-        float3 b=x[face.x].xyz,e=x[face.y].xyz-b,f=x[face.z].xyz-b;
-        if(!nearBox(lo,hi,min(b,min(b+e,b+f)),max(b,max(b+e,b+f)),1.e-7f))continue;
-        float3 normal=cross(e,f);float d0=dot(a0-b,normal),d1=dot(a1-b,normal);
-        if((d0>0 && d1>0)||(d0<0 && d1<0)||d0==d1)continue;
-        float3 hit=a0+(d0/(d0-d1))*(a1-a0);
-        auto closest=vertexTriangle(hit,b,b+e,b+f);
-        if(dot(closest.difference,closest.difference)<1.e-14f)fail(status,InitialIntersection);
+    }
+    if(!vt) for(uint basePacket=0;basePacket<facePackets;basePacket+=32) {
+        uint active=overlappingPackets(boxes,0,basePacket+lane,facePackets,
+                                       lo,hi,0,true,cfg.limits.w!=0,lane);
+        while(active) {
+            uint chunk=ctz(active)&~3u;
+            uint four=(active>>chunk)&15u;
+            active &= ~(15u<<chunk);
+            uint j=(basePacket+chunk)*packetWidth+lane;
+            if(j>=cfg.counts.y || !(four&(1u<<(lane/packetWidth))))continue;
+            uint3 face=elems[j].nodes.xyz;
+            if(any(face==a.x)||any(face==a.y))continue;
+            float3 b=x[face.x].xyz,e=x[face.y].xyz-b,f=x[face.z].xyz-b;
+            if(!nearBox(lo,hi,min(b,min(b+e,b+f)),max(b,max(b+e,b+f)),1.e-7f))continue;
+            float3 normal=cross(e,f);float d0=dot(a0-b,normal),d1=dot(a1-b,normal);
+            if((d0>0 && d1>0)||(d0<0 && d1<0)||d0==d1)continue;
+            float3 hit=a0+(d0/(d0-d1))*(a1-a0);
+            auto closest=vertexTriangle(hit,b,b+e,b+f);
+            if(dot(closest.difference,closest.difference)<1.e-14f)fail(status,InitialIntersection);
+        }
     }
     if(lane==0)counts[row]=found;
 }
