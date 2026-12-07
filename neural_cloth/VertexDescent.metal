@@ -77,24 +77,20 @@ kernel void cloth_vertex_descent_parallel(device float4* x [[buffer(0)]],device 
     if(pins[i]){if(!groupID&&!lane)trial[i]=float4(start,0);return;}
     LocalObjective obj={x,old,vel,elements,offsets,entries,pads,pairs,slots,incidence,degrees,padMask};
     threadgroup float4 sample[7];
-    if(groupID==0){
-        auto value=localVariation(obj,i,start,c,lane);
-        if(lane==0)sample[0]=value;
+    constexpr float eps=8.e-6f;
+    float3 point=start;
+    if(groupID){
+        float3 delta=0;
+        delta[(groupID-1)/2]=eps;
+        point=(groupID&1)?start+delta:start-delta;
     }
+    auto value=localVariation(obj,i,point,c,lane);
+    if(lane==0)sample[groupID]=value;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if(dot(sample[0].xyz,sample[0].xyz)<1.e-9f){
         if(!groupID&&!lane)trial[i]=float4(start,0);
         return;
     }
-    constexpr float eps=8.e-6f;
-    if(groupID>0){
-        float3 delta=0;uint column=(groupID-1)/2;
-        delta[column]=eps;
-        float3 probe=(groupID&1)?start+delta:start-delta;
-        auto value=localVariation(obj,i,probe,c,lane);
-        if(lane==0)sample[groupID]=value;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     if(groupID==0){
         float3x3 H;
         for(uint k=0;k<3;++k)H[k]=(sample[1+2*k].xyz-sample[2+2*k].xyz)/(2*eps);

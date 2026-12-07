@@ -110,13 +110,20 @@ kernel void cloth_cg_update(device const float4* g [[buffer(0)]],device const fl
 
 // For a small coupled sheet, the complete Krylov direction fits in one group.
 // Keep the reference SIMD reduction order across each sparse row and dot product.
+inline float4 newtonTrialPoint(float4 x,float3 old,float3 correction,float scale,constant Config& c){
+    float3 v=x.xyz+scale*correction,from=v-old;
+    float len=length(from);
+    if(len>c.world.z)v=old+c.world.z*from/len;
+    v.z=max(c.world.x+1.e-6f,v.z);
+    return float4(v,x.w);
+}
 kernel void cloth_krylov_group(device const float4* x [[buffer(0)]],device const float4* old [[buffer(1)]],
         device const uint* neighbours [[buffer(2)]],device const uint* offsets [[buffer(3)]],device const PairResult* blocks [[buffer(4)]],
         device const Pair* pairs [[buffer(5)]],device const uint* slots [[buffer(6)]],device const uint* incidence [[buffer(7)]],
         device const uint* degrees [[buffer(8)]],device const uint* pins [[buffer(9)]],device Krylov* cg [[buffer(10)]],
-        device const float4* matrix [[buffer(11)]],device NewtonState* s [[buffer(12)]],device float4* product [[buffer(13)]],
+        device const float4* matrix [[buffer(11)]],device NewtonState* s [[buffer(12)]],device float4* lastPosition [[buffer(13)]],
         device const float4* g [[buffer(14)]],constant Config& c [[buffer(15)]],
-    device const float3x3* inv [[buffer(16)]],constant uint& iterations [[buffer(17)]],
+    device const float3x3* inv [[buffer(16)]],constant uint& iterations [[buffer(17)]],device float4* firstTrial [[buffer(18)]],
     uint wave [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]],
     uint waves [[simdgroups_per_threadgroup]]) {
     // SIMD group zero owns four consecutive stripes. Preserve the original dot
@@ -125,20 +132,30 @@ kernel void cloth_krylov_group(device const float4* x [[buffer(0)]],device const
     threadgroup packed_float3 directions[128];
     threadgroup float4 localProduct[128];
     threadgroup NewtonState state;
-    Krylov owned[stripes];
+    float3 correction[stripes],residual[stripes];
     float3x3 inverse[stripes];
     float damping[stripes];
     if(wave==0){
-        if(lane==0)state=*s;
+        float rz=0,energy=0;
         #pragma unroll
         for(uint stripe=0;stripe<stripes;++stripe){
             uint i=lane+32*stripe;
             if(i<c.counts.x){
-                owned[stripe]=cg[i];
-                directions[i]=packed_float3(owned[stripe].p.xyz);
+                lastPosition[i]=x[i];
+                correction[stripe]=0;
+                residual[stripe]=-g[i].xyz;
                 inverse[stripe]=inv[i];
+                float3 p=inverse[stripe]*residual[stripe];
+                directions[i]=packed_float3(p);
                 damping[stripe]=.06f*old[i].w/(c.material.x*c.material.x);
+                rz+=dot(residual[stripe],p);
+                energy+=g[i].w;
             }
+        }
+        rz=simd_sum(rz);energy=simd_sum(energy);
+        if(lane==0){
+            state=*s;state.rz=rz;state.active=uint(rz>1.e-24f);
+            state.lastEnergy=energy;state.accepted=0;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -153,9 +170,10 @@ kernel void cloth_krylov_group(device const float4* x [[buffer(0)]],device const
             for(uint stripe=0;stripe<stripes;++stripe){
                 uint i=lane+32*stripe;
                 if(i<c.counts.x){
-                    float3 hp=localProduct[i].xyz+damping[stripe]*owned[stripe].p.xyz;
-                    owned[stripe].hp=float4(hp,0);
-                    denom+=dot(hp,owned[stripe].p.xyz);
+                    float3 p=float3(directions[i]);
+                    float3 hp=localProduct[i].xyz+damping[stripe]*p;
+                    localProduct[i]=float4(hp,0);
+                    denom+=dot(hp,p);
                 }
             }
             denom=simd_sum(denom);
@@ -165,11 +183,11 @@ kernel void cloth_krylov_group(device const float4* x [[buffer(0)]],device const
                 for(uint stripe=0;stripe<stripes;++stripe){
                     uint i=lane+32*stripe;
                     if(i<c.counts.x){
-                        owned[stripe].d.xyz+=alpha*owned[stripe].p.xyz;
-                        owned[stripe].r.xyz-=alpha*owned[stripe].hp.xyz;
-                        float3 z=inverse[stripe]*owned[stripe].r.xyz;
-                        owned[stripe].hp=float4(z,0);
-                        rz+=dot(owned[stripe].r.xyz,z);
+                        correction[stripe]+=alpha*float3(directions[i]);
+                        residual[stripe]-=alpha*localProduct[i].xyz;
+                        float3 z=inverse[stripe]*residual[stripe];
+                        localProduct[i]=float4(z,0);
+                        rz+=dot(residual[stripe],z);
                     }
                 }
                 rz=simd_sum(rz);
@@ -178,8 +196,7 @@ kernel void cloth_krylov_group(device const float4* x [[buffer(0)]],device const
                 for(uint stripe=0;stripe<stripes;++stripe){
                     uint i=lane+32*stripe;
                     if(i<c.counts.x){
-                        owned[stripe].p.xyz=owned[stripe].hp.xyz+beta*owned[stripe].p.xyz;
-                        directions[i]=packed_float3(owned[stripe].p.xyz);
+                        directions[i]=packed_float3(localProduct[i].xyz+beta*float3(directions[i]));
                     }
                 }
                 if(lane==0){state.rz=rz;if(rz<=1.e-24f)state.active=0;}
@@ -191,7 +208,10 @@ kernel void cloth_krylov_group(device const float4* x [[buffer(0)]],device const
         #pragma unroll
         for(uint stripe=0;stripe<stripes;++stripe){
             uint i=lane+32*stripe;
-            if(i<c.counts.x)cg[i]=owned[stripe];
+            if(i<c.counts.x){
+                cg[i].d=float4(correction[stripe],0);
+                firstTrial[i]=newtonTrialPoint(x[i],old[i].xyz,correction[stripe],1.f,c);
+            }
         }
         if(lane==0)*s=state;
     }
@@ -201,8 +221,7 @@ kernel void cloth_newton_trial(device const float4* x [[buffer(0)]],device const
        device float4* trial [[buffer(3)]],constant Config& c [[buffer(4)]],constant float& scale [[buffer(5)]],
        device const NewtonState* s [[buffer(6)]],uint i [[thread_position_in_grid]]){
     if(i>=c.counts.x||s->accepted)return;
-    float3 v=x[i].xyz+scale*cg[i].d.xyz,from=v-old[i].xyz;float len=length(from);
-    if(len>c.world.z)v=old[i].xyz+c.world.z*from/len;v.z=max(c.world.x+1.e-6f,v.z);trial[i]=float4(v,x[i].w);
+    trial[i]=newtonTrialPoint(x[i],old[i].xyz,cg[i].d.xyz,scale,c);
 }
 kernel void cloth_newton_line(device const float4* trial [[buffer(0)]],device const float4* grad [[buffer(1)]],
            device float4* x [[buffer(2)]],device NewtonState* s [[buffer(3)]],device const uint* pins [[buffer(4)]],

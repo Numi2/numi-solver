@@ -96,23 +96,26 @@ void ClothSolver::newton(Command cmd, simd_float2 tolerance) {
             [enc dispatchThreadgroupsWithIndirectBuffer:total_ indirectBufferOffset:4 threadsPerThreadgroup:MTLSizeMake(64,1,1)];
             barrier();
         }
-        bind("cloth_cg_init", {gradient_, diagonal_, krylov_});
-        [enc setBytes:&n_ length:4 atIndex:3];
-        [enc setBuffer:candidate offset:0 atIndex:4];
-        [enc setBuffer:lastTangentPosition_ offset:0 atIndex:5];
-        area(false);
-        if (assembled) {
-            bind("cloth_cg_start", {krylov_, newtonState_, gradient_});
+        if (krylovWidth < 512) {
+            bind("cloth_cg_init", {gradient_, diagonal_, krylov_});
             [enc setBytes:&n_ length:4 atIndex:3];
-            group();
+            [enc setBuffer:candidate offset:0 atIndex:4];
+            [enc setBuffer:lastTangentPosition_ offset:0 atIndex:5];
+            area(false);
+            if (assembled) {
+                bind("cloth_cg_start", {krylov_, newtonState_, gradient_});
+                [enc setBytes:&n_ length:4 atIndex:3];
+                group();
+            }
         }
         const unsigned iterations = assembled ? cachedIterations[outer] : 10;
         if (krylovWidth >= 512) {
             bind("cloth_krylov_group", {candidate,positions,rowNodes_,rowStarts_,pairResult_,pairs_,slots_,incidence_,
-                    degrees_,net_.pins,krylov_,rowMatrix_,newtonState_,newtonGradient_,gradient_});
+                    degrees_,net_.pins,krylov_,rowMatrix_,newtonState_,lastTangentPosition_,gradient_});
             [enc setBytes:&config_ length:sizeof(config_) atIndex:15];
             [enc setBuffer:diagonal_ offset:0 atIndex:16];
             [enc setBytes:&iterations length:4 atIndex:17];
+            [enc setBuffer:newtonTrial_ offset:0 atIndex:18];
             dispatch(2,krylovWidth);
         } else for (unsigned j = 0; j < iterations; ++j) {
             if (assembled) {
@@ -134,11 +137,13 @@ void ClothSolver::newton(Command cmd, simd_float2 tolerance) {
             group();
         }
         for (float scale : {1.f, .5f, .25f, .125f}) {
-            bind("cloth_newton_trial", {candidate, positions, krylov_, newtonTrial_});
-            [enc setBytes:&config_ length:sizeof(config_) atIndex:4];
-            [enc setBytes:&scale length:4 atIndex:5];
-            [enc setBuffer:newtonState_ offset:0 atIndex:6];
-            area(false, true);
+            if (scale!=1.f || krylovWidth<512) {
+                bind("cloth_newton_trial", {candidate, positions, krylov_, newtonTrial_});
+                [enc setBytes:&config_ length:sizeof(config_) atIndex:4];
+                [enc setBytes:&scale length:4 atIndex:5];
+                [enc setBuffer:newtonState_ offset:0 atIndex:6];
+                area(false, true);
+            }
             field(newtonTrial_, newtonGradient_, 2);
             bind("cloth_newton_line", {newtonTrial_, newtonGradient_, candidate, newtonState_, net_.pins});
             [enc setBytes:&n_ length:4 atIndex:5];
