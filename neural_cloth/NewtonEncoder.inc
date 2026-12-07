@@ -31,7 +31,8 @@ void ClothSolver::newton(Command cmd, simd_float2 tolerance) {
     simd_uint4 sizes = {n_, config_.counts.w * 12u, unsigned(rowMatrix_.length/16), rowsPerGroup};
     gpu_.encode(cmd, "cloth_newton_begin", 1, {status_, newtonArgs_, newtonState_, repaired_}, &sizes, sizeof(sizes));
     unsigned matrixWords = sizes.z;
-    auto enc = [cmd computeCommandEncoder];
+    // Newton uses tracked buffers. Serial dispatch preserves each dependent field and linear solve.
+    auto enc = [cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
     enc.label = @"Damped numerical cloth correction";
     auto bind = [&](const char *name, std::initializer_list<Buffer> buffers) {
         [enc setComputePipelineState:gpu_.pipeline(name)];
@@ -39,11 +40,9 @@ void ClothSolver::newton(Command cmd, simd_float2 tolerance) {
         for (Buffer b : buffers)
             [enc setBuffer:b offset:0 atIndex:i++];
     };
-    auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
     auto dispatch = [&](unsigned slot, unsigned width) {
         [enc dispatchThreadgroupsWithIndirectBuffer:newtonArgs_ indirectBufferOffset:slot*12
                               threadsPerThreadgroup:MTLSizeMake(width,1,1)];
-        barrier();
     };
     auto group = [&]() { dispatch(2,32); };
     auto area = [&](bool wave, bool line = false) {
@@ -55,7 +54,6 @@ void ClothSolver::newton(Command cmd, simd_float2 tolerance) {
             [enc setBytes:&config_ length:sizeof(config_) atIndex:8];
             [enc setBytes:&phase length:sizeof(phase) atIndex:9];
             [enc dispatchThreads:MTLSizeMake(config_.counts.w,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
-            barrier();
         }
         bind("cloth_newton_field", {x, positions, velocity, elements_, offsets_, entries_, pads, pairs_, slots_,
                                     incidence_, degrees_, net_.pins, g});
@@ -94,7 +92,6 @@ void ClothSolver::newton(Command cmd, simd_float2 tolerance) {
             bind("cloth_tangent_contacts", {candidate, positions, pairs_, slots_, total_, pairResult_, newtonState_});
             [enc setBytes:&config_ length:sizeof(config_) atIndex:7];
             [enc dispatchThreadgroupsWithIndirectBuffer:total_ indirectBufferOffset:4 threadsPerThreadgroup:MTLSizeMake(64,1,1)];
-            barrier();
         }
         if (krylovWidth < 512) {
             bind("cloth_cg_init", {gradient_, diagonal_, krylov_});
@@ -154,7 +151,6 @@ void ClothSolver::newton(Command cmd, simd_float2 tolerance) {
         bind("cloth_newton_done", {newtonState_, newtonArgs_, status_, receipt});
         [enc setBytes:&tolerance length:8 atIndex:4];
         [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-        barrier();
     }
     [enc endEncoding];
     initialLinearization_ = nil;
