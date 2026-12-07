@@ -2,11 +2,34 @@
 #include "ClothSolver.hpp"
 #include <iomanip>
 #include <fstream>
+#include <charconv>
+#include <limits>
 namespace nc {
 // JSON can be opened independently of Metal and inspected after a failed run.
 class Capture {
     std::ofstream out_;
     bool first_ = true;
+    std::string positionText_;
+
+    void writePositions(const simd_float4 *positions, unsigned count) {
+        // Emit the same nine significant digits as the rest of the recording.
+        positionText_.clear();
+        positionText_.reserve(size_t(count) * 48);
+        for (unsigned i = 0; i < count; ++i) {
+            if (i) positionText_.push_back(',');
+            positionText_.push_back('[');
+            for (unsigned axis = 0; axis < 3; ++axis) {
+                if (axis) positionText_.push_back(',');
+                char digits[32];
+                const auto number = std::to_chars(digits, digits + sizeof(digits), positions[i][axis],
+                    std::chars_format::general, std::numeric_limits<float>::max_digits10);
+                if (number.ec != std::errc{}) throw std::runtime_error("Failed to serialize cloth position");
+                positionText_.append(digits, number.ptr);
+            }
+            positionText_.push_back(']');
+        }
+        out_.write(positionText_.data(), positionText_.size());
+    }
 
   public:
     Capture(const std::string &path, const Mesh &mesh, const std::string &scene, float dt, const Material &mat,
@@ -64,8 +87,7 @@ class Capture {
              << ",\"rms\":" << r.rms << ",\"worstNode\":" << worst << ",\"worstForceResidualN\":" << worstN
              << ",\"positions\":[";
         first_ = false;
-        for (unsigned i = 0; i < n; ++i)
-            out_ << (i ? "," : "") << "[" << x[i].x << "," << x[i].y << "," << x[i].z << "]";
+        writePositions(x, n);
         out_ << "],\"pads\":[";
         const auto *pads = (const nccloth::PadMotion *)(actual ?: c.pads).contents;
         const auto *w = (const nccloth::PadResult *)(reactions ?: c.reactions).contents;
