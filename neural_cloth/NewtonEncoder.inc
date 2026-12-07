@@ -50,11 +50,13 @@ void ClothSolver::newton(Command cmd, simd_float2 tolerance) {
         dispatch((line ? 5u : 0u) + (wave ? 0u : 1u), wave ? 32u * rowsPerGroup : 64u);
     };
     auto field = [&](Buffer x, Buffer g, unsigned phase) {
-        bind("cloth_field_elements", {x,positions,elements_,pads,padMask_,parts_,padParts_,newtonState_});
-        [enc setBytes:&config_ length:sizeof(config_) atIndex:8];
-        [enc setBytes:&phase length:sizeof(phase) atIndex:9];
-        [enc dispatchThreads:MTLSizeMake(config_.counts.w,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
-        barrier();
+        if (phase!=3) {
+            bind("cloth_field_elements", {x,positions,elements_,pads,padMask_,parts_,padParts_,newtonState_});
+            [enc setBytes:&config_ length:sizeof(config_) atIndex:8];
+            [enc setBytes:&phase length:sizeof(phase) atIndex:9];
+            [enc dispatchThreads:MTLSizeMake(config_.counts.w,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            barrier();
+        }
         bind("cloth_newton_field", {x, positions, velocity, elements_, offsets_, entries_, pads, pairs_, slots_,
                                     incidence_, degrees_, net_.pins, g});
         [enc setBytes:&config_ length:sizeof(config_) atIndex:13];
@@ -69,7 +71,8 @@ void ClothSolver::newton(Command cmd, simd_float2 tolerance) {
     constexpr unsigned cachedIterations[] = {11, 10, 10, 6};
     const unsigned passes = assembled ? 4 : 3;
     for (unsigned outer = 0; outer < passes; ++outer) {
-        field(candidate, gradient_, 0);
+        // An accepted line trial already owns this exact field. A rejected one leaves the previous field intact.
+        if (outer==0) field(candidate, gradient_, !keepProposalHistory_ ? 3u : 0u);
         if (assembled) {
             bind("cloth_tangent_build", {candidate, positions, elements_, pads, tangent_, newtonState_});
             [enc setBytes:&config_ length:sizeof(config_) atIndex:6];
@@ -98,7 +101,14 @@ void ClothSolver::newton(Command cmd, simd_float2 tolerance) {
             group();
         }
         const unsigned iterations = assembled ? cachedIterations[outer] : 10;
-        for (unsigned j = 0; j < iterations; ++j) {
+        if (assembled && n_<=128 && gpu_.pipeline("cloth_krylov_group").maxTotalThreadsPerThreadgroup>=512) {
+            bind("cloth_krylov_group", {candidate,positions,rowNodes_,rowStarts_,pairResult_,pairs_,slots_,incidence_,
+                    degrees_,net_.pins,krylov_,rowMatrix_,newtonState_,newtonGradient_,gradient_});
+            [enc setBytes:&config_ length:sizeof(config_) atIndex:15];
+            [enc setBuffer:diagonal_ offset:0 atIndex:16];
+            [enc setBytes:&iterations length:4 atIndex:17];
+            dispatch(2,512);
+        } else for (unsigned j = 0; j < iterations; ++j) {
             if (assembled) {
                 bind("cloth_tangent_apply", {candidate, positions, rowNodes_, rowStarts_, pairResult_, pairs_, slots_,
                         incidence_, degrees_, net_.pins, krylov_, rowMatrix_, newtonState_, newtonGradient_, gradient_});
@@ -127,6 +137,7 @@ void ClothSolver::newton(Command cmd, simd_float2 tolerance) {
             bind("cloth_newton_line", {newtonTrial_, newtonGradient_, candidate, newtonState_, net_.pins});
             [enc setBytes:&n_ length:4 atIndex:5];
             [enc setBuffer:newtonArgs_ offset:0 atIndex:6];
+            [enc setBuffer:gradient_ offset:0 atIndex:7];
             dispatch(7,32);
         }
         bind("cloth_newton_done", {newtonState_, newtonArgs_, status_, receipt});

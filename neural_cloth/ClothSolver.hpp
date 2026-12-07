@@ -29,6 +29,11 @@ class ClothSolver {
     void allocateTangent();
     Buffer rowStarts_, rowNodes_, blockStarts_, blockPieces_, rowMatrix_, tangent_, newtonArgs_, newtonState_, newtonTrial_, newtonGradient_, krylov_;
     void newton(Command cmd, simd_float2 tolerance);
+    id<MTLIndirectCommandBuffer> repairCommands_ = nil;
+    Buffer repairConstants_, repairRanges_;
+    nccloth::Config repairConfig_{};
+    unsigned preparedSweeps_ = 0;
+    bool prepareRepairCommands(unsigned sweeps);
     void repair(Command cmd, unsigned sweeps, simd_float2 tolerance);
     Buffer lbS_, lbY_, lbCount_, lbPrev_;
     Buffer padMask_, padParts_, padWrenches_;

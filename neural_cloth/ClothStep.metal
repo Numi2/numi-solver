@@ -101,14 +101,26 @@ kernel void cloth_incidence(device const Pair* rows [[buffer(0)]],device const u
                             device uint* degrees [[buffer(4)]],device uint* count [[buffer(5)]],
                             device atomic_uint* status [[buffer(6)]],constant Config& c [[buffer(7)]],
                             uint tid [[thread_position_in_grid]]){
-    for(uint v=0;v<c.counts.x;++v)degrees[v]=0;
+    // One SIMD group compacts contact features in their original row order.
+    // The final scatter uses the same corner order as the force and CCD sums.
+    for(uint v=tid;v<c.counts.x;v+=32)degrees[v]=0;
     uint total=0;
-    for(uint r=0;r<c.counts.x+c.counts.z;++r)for(uint j=0;j<counts[r];++j){
-        uint slot=r*c.limits.x+j; slots[total]=slot; uint4 ids=rows[slot].nodes;
-        for(uint k=0;k<4;++k){uint v=ids[k];uint d=degrees[v];
-            if(d<c.limits.y){incidence[v*c.limits.y+d]=4*total+k;degrees[v]=d+1;}
+    const uint rowCount=c.counts.x+c.counts.z;
+    for(uint base=0;base<rowCount;base+=32){
+        uint row=base+tid, length=row<rowCount?counts[row]:0;
+        uint start=total+simd_prefix_exclusive_sum(length);
+        for(uint j=0;j<length;++j)slots[start+j]=row*c.limits.x+j;
+        total+=simd_sum(length);
+    }
+    simdgroup_barrier(mem_flags::mem_device);
+    if(tid)return;
+    for(uint index=0;index<total;++index){
+        uint4 nodes=rows[slots[index]].nodes;
+        for(uint k=0;k<4;++k){
+            uint v=nodes[k],degree=degrees[v];
+            if(degree<c.limits.y){incidence[v*c.limits.y+degree]=4*index+k;degrees[v]=degree+1;}
             else fail(status,IncidenceOverflow);
-        }++total;
+        }
     }
     count[0]=total;
     count[1]=(total+63)/64;count[2]=1;count[3]=1;

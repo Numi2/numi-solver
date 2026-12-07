@@ -150,3 +150,10 @@ kernel void cloth_repair_stop(device const float4* residual [[buffer(13)]],devic
     if(rms<=tol.x+tol.y*receipt[0])for(uint i=lane;i<colors;i+=32){args[6*i]=args[6*i+3]=0;}
     if(lane==0&&rms<=tol.x+tol.y*receipt[0])args[6*colors]=0;
 }
+
+// Omit a whole ordered block of independent-color sweeps once the nonlinear
+// residual is accepted, including when Newton has already supplied the solution.
+kernel void cloth_repair_range(device const uint* args [[buffer(0)]], device uint2* ranges [[buffer(1)]],
+        constant uint4& block [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    ranges[block.x] = uint2(block.y, args[0] ? block.z : 0u);
+}

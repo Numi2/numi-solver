@@ -138,8 +138,8 @@ void ClothSolver::buildPairs(Command cmd) {
                 &config_, sizeof(config_));
     gpu_.encode(cmd, "cloth_pairs", size_t(rows_) * 32, {positions, elements_, edges_, pairs_, counts_, status_, packetBounds_}, &config_,
                 sizeof(config_));
-    gpu_.encode(cmd, "cloth_incidence", 1, {pairs_, counts_, slots_, incidence_, degrees_, total_, status_},
-                &config_, sizeof(config_));
+    gpu_.encode(cmd, "cloth_incidence", 32, {pairs_, counts_, slots_, incidence_, degrees_, total_, status_},
+                &config_, sizeof(config_), 32);
 }
 void ClothSolver::precondition(Command cmd, unsigned mode) {
     auto enc = [cmd computeCommandEncoder];
@@ -184,6 +184,8 @@ void ClothSolver::encodePredictor(Command cmd) {
 }
 Buffer ClothSolver::prepareContacts(Command cmd) {
     if (assembled) allocateTangent();
+    if (!keepProposalHistory_ && gpu_.pipeline("cloth_vertex_descent_parallel").maxTotalThreadsPerThreadgroup>=224)
+        prepareRepairCommands(repairSweeps);
     auto receipt = gpu_.allocate(status_.length);
     auto clear = [cmd blitCommandEncoder];
     [clear fillBuffer:status_ range:NSMakeRange(0, status_.length) value:0];
@@ -293,6 +295,59 @@ void ClothSolver::prepare(Command cmd, bool numerical, float absRms, float relRm
 }
 #include "FreeSheet.inc"
 #include "NewtonEncoder.inc"
+// Store the immutable color order once. The device selects complete four-sweep
+// ranges at the same residual checkpoints as the direct-dispatch implementation.
+bool ClothSolver::prepareRepairCommands(unsigned sweeps) {
+    if (keepProposalHistory_ || !sweeps || sweeps>128 || ![gpu_.device supportsFamily:MTLGPUFamilyApple6]) return false;
+    if (preparedSweeps_==sweeps && repairCommands_ && !std::memcmp(&config_,&repairConfig_,sizeof(config_))) return true;
+    const unsigned colors=unsigned(colorOffsets_.size()-1);
+    const unsigned count=2*colors*sweeps;
+    auto desc=[MTLIndirectCommandBufferDescriptor new];
+    desc.commandTypes=MTLIndirectCommandTypeConcurrentDispatch;
+    desc.inheritPipelineState=NO;
+    desc.inheritBuffers=NO;
+    desc.maxKernelBufferBindCount=25;
+    auto commands=[gpu_.device newIndirectCommandBufferWithDescriptor:desc maxCommandCount:count options:MTLResourceStorageModeShared];
+    if (!commands) return false;
+    struct alignas(16) Parameters { simd_uint2 interval; unsigned epoch, pad; };
+    std::vector<Parameters> params;
+    for (unsigned sweep=0;sweep<sweeps;++sweep)
+        for (unsigned color=0;color<colors;++color)
+            params.push_back({{colorOffsets_[color],colorOffsets_[color+1]-colorOffsets_[color]},1+sweep*colors+color,0});
+    const size_t prefix=(sizeof(config_)+15)&~size_t(15);
+    repairConstants_=gpu_.allocate(prefix+params.size()*sizeof(Parameters));
+    std::memcpy(repairConstants_.contents,&config_,sizeof(config_));
+    std::memcpy(static_cast<char*>(repairConstants_.contents)+prefix,params.data(),params.size()*sizeof(Parameters));
+    auto solve=gpu_.pipeline("cloth_vertex_descent_parallel"), apply=gpu_.pipeline("cloth_color_apply");
+    for (unsigned i=0;i<params.size();++i) {
+        const size_t offset=prefix+i*sizeof(Parameters);
+        const unsigned nodes=params[i].interval.y;
+        for (unsigned part=0;part<2;++part) {
+            auto command=[commands indirectComputeCommandAtIndex:2*i+part];
+            [command setComputePipelineState:part?apply:solve];
+            unsigned j=0;
+            for (Buffer b : {candidate, positions, velocity, elements_, offsets_, entries_, pads, pairs_, slots_,
+                             incidence_, degrees_, colorNodes_, net_.pins, choice_, colorNodes_})
+                [command setKernelBuffer:b offset:0 atIndex:j++];
+            [command setKernelBuffer:repairConstants_ offset:0 atIndex:15];
+            [command setKernelBuffer:repairConstants_ offset:offset atIndex:16];
+            [command setKernelBuffer:motionEpoch_ offset:0 atIndex:21];
+            [command setKernelBuffer:stableEpoch_ offset:0 atIndex:22];
+            [command setKernelBuffer:repairConstants_ offset:offset+offsetof(Parameters,epoch) atIndex:23];
+            [command setKernelBuffer:padMask_ offset:0 atIndex:24];
+            [command concurrentDispatchThreadgroups:MTLSizeMake(part?(nodes+63)/64:nodes,1,1)
+                              threadsPerThreadgroup:MTLSizeMake(part?64:224,1,1)];
+            [command setBarrier];
+        }
+    }
+    if (@available(macOS 15.0,iOS 18.0,*)) {
+        if (repairCommands_) [gpu_.residency removeAllocation:repairCommands_];
+        [gpu_.residency addAllocation:commands];
+    }
+    repairCommands_=commands; preparedSweeps_=sweeps;repairConfig_=config_;
+    repairRanges_=gpu_.allocate(((sweeps+3)/4)*8);
+    return true;
+}
 void ClothSolver::repair(Command cmd, unsigned sweeps, simd_float2 tolerance) {
     unsigned colors = unsigned(colorOffsets_.size() - 1);
     auto parallel = gpu_.pipeline("cloth_vertex_descent_parallel");
@@ -321,8 +376,30 @@ void ClothSolver::repair(Command cmd, unsigned sweeps, simd_float2 tolerance) {
     simd_uint2 dim = {colors, n_};
     [enc setBytes:&dim length:8 atIndex:20];
     auto residual = gpu_.pipeline("cloth_vertex_residual"), stop = gpu_.pipeline("cloth_repair_stop");
+    bool indirectBlocks = wideEnough && prepareRepairCommands(sweeps);
+    if (indirectBlocks) {
+        for (Buffer b : {candidate,choice_,motionEpoch_,stableEpoch_})
+            [enc useResource:b usage:MTLResourceUsageRead|MTLResourceUsageWrite];
+        for (Buffer b : {positions,velocity,elements_,offsets_,entries_,pads,pairs_,slots_,incidence_,degrees_,
+                         colorNodes_,net_.pins,padMask_,repairConstants_}) [enc useResource:b usage:MTLResourceUsageRead];
+    }
     for (unsigned s = 0; s < sweeps; ++s) {
-        for (unsigned c = 0; c < colors; ++c) {
+        if (indirectBlocks) {
+            unsigned block=s/4, span=std::min(4u,sweeps-s);
+            simd_uint4 range={block,2*colors*s,2*colors*span,0};
+            [enc setComputePipelineState:gpu_.pipeline("cloth_repair_range")];
+            [enc setBuffer:repairDispatch_ offset:0 atIndex:0];
+            [enc setBuffer:repairRanges_ offset:0 atIndex:1];
+            [enc setBytes:&range length:sizeof(range) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [enc executeCommandsInBuffer:repairCommands_ indirectBuffer:repairRanges_ indirectBufferOffset:block*8];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [enc setBuffer:candidate offset:0 atIndex:0];
+            [enc setBuffer:positions offset:0 atIndex:1];
+            [enc setBuffer:velocity offset:0 atIndex:2];
+            s += span-1;
+        } else for (unsigned c = 0; c < colors; ++c) {
             simd_uint2 interval = {colorOffsets_[c], colorOffsets_[c + 1] - colorOffsets_[c]};
             [enc setBytes:&interval length:8 atIndex:16];
             unsigned epoch = 1+s*colors+c;

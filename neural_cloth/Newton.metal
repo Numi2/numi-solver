@@ -44,7 +44,7 @@ kernel void cloth_newton_field(device const float4* x [[buffer(0)]],device const
     if((phase==1 && !state->active)||(phase==2 && state->accepted))return;
     uint i=id/32;if(i>=c.counts.x)return;
     LocalObjective obj={x,old,vel,elements,offsets,entries,pads,pairs,slots,incidence,degrees,padMask};
-    float4 v=localVariation<true>(obj,i,x[i].xyz,c,lane,true,elastic,padTerms);
+    float4 v=localVariation<true>(obj,i,x[i].xyz,c,lane,true,elastic,padTerms,phase==3);
     if(pins[i])v.xyz=0;if(x[i].z<=c.world.x+1.2e-6f)v.z=min(0.f,v.z);
     if(lane==0)g[i]=v;
 }
@@ -81,9 +81,10 @@ kernel void cloth_cg_probe(device const Krylov* cg [[buffer(0)]],device NewtonSt
     }
     for(uint i=lane;i<spec.x;i+=32)trial[i]=float4(x[i].xyz+h*cg[i].p.xyz,x[i].w);
 }
-kernel void cloth_cg_update(device const float4* g [[buffer(0)]],device const float4* probe [[buffer(1)]],
-     device Krylov* cg [[buffer(2)]],device NewtonState* s [[buffer(3)]],device const float4* old [[buffer(4)]],
-     device const float3x3* inv [[buffer(5)]],constant Config& c [[buffer(6)]],constant uint& cached [[buffer(7)]],uint lane [[thread_index_in_simdgroup]]){
+template<typename Probe, typename Direction, typename State>
+inline void updateKrylov(device const float4* g,Probe probe,
+     Direction cg,State s,device const float4* old,
+     device const float3x3* inv,constant Config& c,uint cached,uint lane){
     if(!s->active)return;
     float denom=0,rz=0,previous=s->rz;
     for(uint i=lane;i<c.counts.x;i+=32){
@@ -101,6 +102,41 @@ kernel void cloth_cg_update(device const float4* g [[buffer(0)]],device const fl
     for(uint i=lane;i<c.counts.x;i+=32)cg[i].p.xyz=cg[i].hp.xyz+beta*cg[i].p.xyz;
     if(lane==0){s->rz=rz;if(rz<=1.e-24f)s->active=0;}
 }
+kernel void cloth_cg_update(device const float4* g [[buffer(0)]],device const float4* probe [[buffer(1)]],
+     device Krylov* cg [[buffer(2)]],device NewtonState* s [[buffer(3)]],device const float4* old [[buffer(4)]],
+     device const float3x3* inv [[buffer(5)]],constant Config& c [[buffer(6)]],constant uint& cached [[buffer(7)]],uint lane [[thread_index_in_simdgroup]]){updateKrylov(g,probe,cg,s,old,inv,c,cached,lane);}
+
+// For a small coupled sheet, the complete Krylov direction fits in one group.
+// Keep the reference SIMD reduction order across each sparse row and dot product.
+kernel void cloth_krylov_group(device const float4* x [[buffer(0)]],device const float4* old [[buffer(1)]],
+        device const uint* neighbours [[buffer(2)]],device const uint* offsets [[buffer(3)]],device const PairResult* blocks [[buffer(4)]],
+        device const Pair* pairs [[buffer(5)]],device const uint* slots [[buffer(6)]],device const uint* incidence [[buffer(7)]],
+        device const uint* degrees [[buffer(8)]],device const uint* pins [[buffer(9)]],device Krylov* cg [[buffer(10)]],
+        device const float4* matrix [[buffer(11)]],device NewtonState* s [[buffer(12)]],device float4* product [[buffer(13)]],
+        device const float4* g [[buffer(14)]],constant Config& c [[buffer(15)]],
+    device const float3x3* inv [[buffer(16)]],constant uint& iterations [[buffer(17)]],
+    uint wave [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]],
+    uint waves [[simdgroups_per_threadgroup]]) {
+    // Direction vectors and dot products never leave this workgroup during a solve.
+    threadgroup Krylov localCG[128];
+    threadgroup float4 localProduct[128];
+    threadgroup NewtonState state;
+    uint index=wave*32+lane;
+    if(index==0)state=*s;
+    if(index<c.counts.x)localCG[index]=cg[index];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for(uint j=0;j<iterations;++j) {
+        if(!state.active)break;
+        for(uint i=wave;i<c.counts.x;i+=waves)
+            tangentRow(x,old,neighbours,offsets,blocks,pairs,slots,incidence,degrees,pins,localCG,matrix,localProduct,g,c,i,lane);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if(wave==0)updateKrylov(g,localProduct,localCG,&state,old,inv,c,1u,lane);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if(index<c.counts.x)cg[index]=localCG[index];
+    if(index==0)*s=state;
+}
+
 kernel void cloth_newton_trial(device const float4* x [[buffer(0)]],device const float4* old [[buffer(1)]],device const Krylov* cg [[buffer(2)]],
        device float4* trial [[buffer(3)]],constant Config& c [[buffer(4)]],constant float& scale [[buffer(5)]],
        device const NewtonState* s [[buffer(6)]],uint i [[thread_position_in_grid]]){
@@ -110,12 +146,12 @@ kernel void cloth_newton_trial(device const float4* x [[buffer(0)]],device const
 }
 kernel void cloth_newton_line(device const float4* trial [[buffer(0)]],device const float4* grad [[buffer(1)]],
            device float4* x [[buffer(2)]],device NewtonState* s [[buffer(3)]],device const uint* pins [[buffer(4)]],
-           constant uint& n [[buffer(5)]],device uint* args [[buffer(6)]],uint lane [[thread_index_in_simdgroup]]){
+           constant uint& n [[buffer(5)]],device uint* args [[buffer(6)]],device float4* acceptedGradient [[buffer(7)]],uint lane [[thread_index_in_simdgroup]]){
     if(!s->run||s->accepted)return;float E=0,sq=0;uint free=0;
     for(uint i=lane;i<n;i+=32){E+=grad[i].w;sq+=dot(grad[i].xyz,grad[i].xyz);free+=pins[i]==0;}
     E=simd_sum(E);sq=simd_sum(sq);free=simd_sum(free);
     if(E<=s->lastEnergy+1.e-12f && isfinite(sq)){
-        for(uint i=lane;i<n;i+=32)x[i]=trial[i];
+        for(uint i=lane;i<n;i+=32){x[i]=trial[i];acceptedGradient[i]=grad[i];}
         if(lane==0){s->rms=sqrt(sq/max(1.f,float(3*free)));s->accepted=1;args[15]=args[18]=args[21]=0;}
     }
 }

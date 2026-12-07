@@ -54,8 +54,13 @@ class Device {
         auto descriptor = [MTLComputePipelineDescriptor new];
         descriptor.computeFunction = fn;
         NSString *entry = fn.name;
+        if ([entry isEqualToString:@"cloth_vertex_descent_parallel"] || [entry isEqualToString:@"cloth_color_apply"])
+            descriptor.supportIndirectCommandBuffers = YES;
         if ([entry isEqualToString:@"cloth_vertex_descent_parallel"]) {
             descriptor.maxTotalThreadsPerThreadgroup = 224;
+            descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+        } else if ([entry isEqualToString:@"cloth_krylov_group"]) {
+            descriptor.maxTotalThreadsPerThreadgroup = 512;
             descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
         } else if ([entry hasPrefix:@"cloth_"]) {
             descriptor.maxTotalThreadsPerThreadgroup = 128;
