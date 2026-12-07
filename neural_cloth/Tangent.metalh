@@ -100,6 +100,19 @@ inline void tangentRow(device const float4* x,device const float4* old,
         product[i]=float4(pins[i]?float3(0):hp,0);
     }
 }
+// Drop inactive suffixes without moving a contribution to another SIMD lane.
+kernel void cloth_active_tangent_degrees(device const PairResult* blocks [[buffer(0)]],
+        device const uint* incidence [[buffer(1)]],device const uint* degrees [[buffer(2)]],
+        device uint* lastActive [[buffer(3)]],constant uint& nodes [[buffer(4)]],
+        uint tid [[thread_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    uint node=tid/32;
+    if(node>=nodes)return;
+    uint end=0;
+    for(uint j=lane;j<degrees[node];j+=32)
+        if(blocks[incidence[incidence[node]+j]/4].slipWeights.x)end=j+1;
+    end=simd_max(end);
+    if(lane==0)lastActive[node]=end;
+}
 kernel void cloth_tangent_apply(device const float4* x [[buffer(0)]],device const float4* old [[buffer(1)]],
         device const uint* neighbours [[buffer(2)]],device const uint* offsets [[buffer(3)]],device const PairResult* blocks [[buffer(4)]],
         device const Pair* pairs [[buffer(5)]],device const uint* slots [[buffer(6)]],device const uint* incidence [[buffer(7)]],

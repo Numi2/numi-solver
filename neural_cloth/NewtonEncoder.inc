@@ -93,6 +93,14 @@ void ClothSolver::newton(Command cmd, simd_float2 tolerance) {
             [enc setBytes:&config_ length:sizeof(config_) atIndex:7];
             [enc dispatchThreadgroupsWithIndirectBuffer:total_ indirectBufferOffset:4 threadsPerThreadgroup:MTLSizeMake(64,1,1)];
         }
+        Buffer linearDegrees=degrees_;
+        if (assembled && !keepProposalHistory_ && n_>=256) {
+            // The vertex-repair trial buffer is scratch until the Newton pass finishes.
+            linearDegrees=choice_;
+            bind("cloth_active_tangent_degrees",{pairResult_,incidence_,degrees_,linearDegrees});
+            [enc setBytes:&n_ length:sizeof(n_) atIndex:4];
+            area(true);
+        }
         if (krylovWidth < 512) {
             bind("cloth_cg_init", {gradient_, diagonal_, krylov_});
             [enc setBytes:&n_ length:4 atIndex:3];
@@ -117,7 +125,7 @@ void ClothSolver::newton(Command cmd, simd_float2 tolerance) {
         } else for (unsigned j = 0; j < iterations; ++j) {
             if (assembled) {
                 bind("cloth_tangent_apply", {candidate, positions, rowNodes_, rowStarts_, pairResult_, pairs_, slots_,
-                        incidence_, degrees_, pins_, krylov_, rowMatrix_, newtonState_, newtonGradient_, gradient_});
+                        incidence_, linearDegrees, pins_, krylov_, rowMatrix_, newtonState_, newtonGradient_, gradient_});
                 [enc setBytes:&config_ length:sizeof(config_) atIndex:15];
                 area(true);
             } else {

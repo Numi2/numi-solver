@@ -11,6 +11,33 @@ static bool samePair(const Pair &a, const Pair &b) {
          !memcmp(&a.normalPrior, &b.normalPrior, sizeof(a.normalPrior)) &&
          a.strength == b.strength;
 }
+// Conservative contact graphs can contain zero tangents before, between and after
+// active corners. Preserve their original SIMD lanes and their order.
+static void checkActiveTangentDegrees(Device &gpu) {
+  constexpr unsigned nodes=5, width=74;
+  std::vector<unsigned> incidence(nodes+width*nodes), degrees{0,5,32,74,74};
+  std::vector<PairResult> tangents(width*nodes);
+  for (unsigned i=0;i<nodes;++i) {
+    incidence[i]=nodes+i*width;
+    for (unsigned k=0;k<degrees[i];++k) {
+      unsigned pair=i*width+k;
+      incidence[incidence[i]+k]=4*pair+(k%4);
+      bool active=(i==2 && (k==0 || k==31)) || (i==3 && (k==2 || k==34)) || (i==4 && k==73);
+      tangents[pair].slipWeights.x=active?1.f:0.f;
+    }
+  }
+  auto input=gpu.allocate(sizeof(PairResult)*tangents.size(),tangents.data());
+  auto corners=gpu.allocate(sizeof(unsigned)*incidence.size(),incidence.data());
+  auto degree=gpu.allocate(sizeof(unsigned)*nodes,degrees.data());
+  auto output=gpu.allocate(sizeof(unsigned)*nodes);
+  auto queue=[gpu.device newCommandQueue];
+  auto cmd=[queue commandBuffer];
+  gpu.encode(cmd,"cloth_active_tangent_degrees",8*32,{input,corners,degree,output},&nodes,sizeof(nodes));
+  [cmd commit]; [cmd waitUntilCompleted];
+  const unsigned expected[]={0,0,32,35,74};
+  if (cmd.error || !std::equal(expected,expected+nodes,static_cast<const unsigned *>(output.contents)))
+    throw std::runtime_error("Incorrect active tangent range");
+}
 static void checkCornerLists(Device &gpu, unsigned columns) {
   constexpr unsigned nodes = 12, rowLimit = 96, pairCapacity = nodes * rowLimit;
   std::vector<Pair> records(pairCapacity);
@@ -209,6 +236,7 @@ int main(int argc, char **argv) {
       if (side < 3 || side > 48)
         throw std::runtime_error("Invalid mesh size");
       Device gpu(MTLCreateSystemDefaultDevice(), @(argv[1]));
+      checkActiveTangentDegrees(gpu);
       for (unsigned columns : {32u,64u,448u,512u}) checkCornerLists(gpu,columns);
       std::unique_ptr<Device> previous;
       if (argc == 4)
