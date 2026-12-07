@@ -69,6 +69,10 @@ void ClothSolver::newton(Command cmd, simd_float2 tolerance) {
     };
     // A shorter final linear correction avoids oversolving the last local model.
     constexpr unsigned cachedIterations[] = {11, 10, 10, 6};
+    // Each SIMD group evaluates independent sparse rows. The reduction for each row keeps its original order.
+    const NSUInteger groupCapacity = assembled && n_ <= 128
+        ? gpu_.pipeline("cloth_krylov_group").maxTotalThreadsPerThreadgroup : 0;
+    const unsigned krylovWidth = unsigned(std::min<NSUInteger>(1024, groupCapacity) / 32) * 32;
     const unsigned passes = assembled ? 4 : 3;
     for (unsigned outer = 0; outer < passes; ++outer) {
         // An accepted line trial already owns this exact field. A rejected one leaves the previous field intact.
@@ -103,13 +107,13 @@ void ClothSolver::newton(Command cmd, simd_float2 tolerance) {
             group();
         }
         const unsigned iterations = assembled ? cachedIterations[outer] : 10;
-        if (assembled && n_<=128 && gpu_.pipeline("cloth_krylov_group").maxTotalThreadsPerThreadgroup>=512) {
+        if (krylovWidth >= 512) {
             bind("cloth_krylov_group", {candidate,positions,rowNodes_,rowStarts_,pairResult_,pairs_,slots_,incidence_,
                     degrees_,net_.pins,krylov_,rowMatrix_,newtonState_,newtonGradient_,gradient_});
             [enc setBytes:&config_ length:sizeof(config_) atIndex:15];
             [enc setBuffer:diagonal_ offset:0 atIndex:16];
             [enc setBytes:&iterations length:4 atIndex:17];
-            dispatch(2,512);
+            dispatch(2,krylovWidth);
         } else for (unsigned j = 0; j < iterations; ++j) {
             if (assembled) {
                 bind("cloth_tangent_apply", {candidate, positions, rowNodes_, rowStarts_, pairResult_, pairs_, slots_,

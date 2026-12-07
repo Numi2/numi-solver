@@ -60,13 +60,19 @@ class Device {
             descriptor.maxTotalThreadsPerThreadgroup = 224;
             descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
         } else if ([entry isEqualToString:@"cloth_krylov_group"]) {
-            descriptor.maxTotalThreadsPerThreadgroup = 512;
+            descriptor.maxTotalThreadsPerThreadgroup = std::min<NSUInteger>(1024, device.maxThreadsPerThreadgroup.width);
             descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
         } else if ([entry hasPrefix:@"cloth_"]) {
             descriptor.maxTotalThreadsPerThreadgroup = 128;
         }
         auto p = [device newComputePipelineStateWithDescriptor:descriptor options:MTLPipelineOptionNone
                                                    reflection:nil error:&err];
+        if (!p && [entry isEqualToString:@"cloth_krylov_group"] && descriptor.maxTotalThreadsPerThreadgroup > 512) {
+            // A device can support a larger group than this specific pipeline can compile.
+            descriptor.maxTotalThreadsPerThreadgroup = 512;
+            p = [device newComputePipelineStateWithDescriptor:descriptor options:MTLPipelineOptionNone
+                                                   reflection:nil error:&err];
+        }
         if (!p || p.threadExecutionWidth != 32)
             throw std::runtime_error(err.localizedDescription.UTF8String ?: "Requires 32-wide Metal SIMD groups");
         if (@available(macOS 15.0,iOS 18.0,*)) [residency addAllocation:p];
