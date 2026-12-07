@@ -11,7 +11,7 @@ add_custom_command(OUTPUT "${cloth_lib}"
     COMMAND xcrun -sdk macosx metallib "${CMAKE_CURRENT_BINARY_DIR}/Newton.air" "${CMAKE_CURRENT_BINARY_DIR}/VertexDescent.air" "${CMAKE_CURRENT_BINARY_DIR}/Numerical.air" "${CMAKE_CURRENT_BINARY_DIR}/FingerContact.air" "${CMAKE_CURRENT_BINARY_DIR}/Preconditioner.air" "${CMAKE_CURRENT_BINARY_DIR}/NeuralCloth.air" "${CMAKE_CURRENT_BINARY_DIR}/ClothStep.air" "${CMAKE_CURRENT_BINARY_DIR}/Integrator.air" -o "${cloth_lib}"
     DEPENDS Tangent.metalh PileCompression.h NeuralCloth.metal ClothStep.metal Integrator.metal ClothTypes.h Closest.h ClothEnergy.h Preconditioner.metal FingerContact.metal Numerical.metal VertexDescent.metal ContactTerms.metalh LocalObjective.metalh Newton.metal VERBATIM)
 add_custom_target(numi_cloth_shaders DEPENDS "${cloth_lib}")
-set(cloth_identity_inputs NeuralOptimizer.mm NeuralOptimizer.hpp NeuralCloth.metal ClothEnergy.h Closest.h
+set(cloth_identity_inputs ClothPipelineDescriptor.hpp NeuralOptimizer.mm NeuralOptimizer.hpp NeuralCloth.metal ClothEnergy.h Closest.h
     ClothMesh.hpp ClothSolver.mm ClothSolver.hpp ClothTypes.h ClothStep.metal Integrator.metal Preconditioner.metal
     FingerContact.metal ContactTerms.metalh VertexDescent.metal LocalObjective.metalh Newton.metal NewtonEncoder.inc FreeSheet.inc PileCompression.h Tangent.metalh Numerical.metal)
 set(cloth_identity "")
@@ -36,6 +36,9 @@ if(BUILD_TESTING)
         "${CMAKE_CURRENT_SOURCE_DIR}/resources/nedo-fp32.bin" "${CMAKE_CURRENT_SOURCE_DIR}/resources/parity.bin")
 endif()
 
+add_executable(numi-cloth-bake EXCLUDE_FROM_ALL bake_cloth_pipelines.mm)
+target_compile_options(numi-cloth-bake PRIVATE -fobjc-arc)
+target_link_libraries(numi-cloth-bake PRIVATE "-framework Foundation" "-framework Metal")
 add_executable(numi-cloth cloth_run.mm)
 target_link_libraries(numi-cloth PRIVATE numi_neural_cloth)
 target_compile_options(numi-cloth PRIVATE -fobjc-arc)

@@ -1,4 +1,5 @@
 #pragma once
+#include "ClothPipelineDescriptor.hpp"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
@@ -16,9 +17,11 @@ namespace nc {
 using Buffer = id<MTLBuffer>;
 using Command = id<MTLCommandBuffer>;
 class Device {
+    id<MTLBinaryArchive> archive_ = nil;
     std::map<std::string, id<MTLComputePipelineState>> pipelines_;
 
   public:
+    size_t archiveHits = 0;
     id<MTLResidencySet> residency = nil;
     id<MTLDevice> device;
     id<MTLLibrary> library;
@@ -32,6 +35,12 @@ class Device {
             }
         }
         library = [device newLibraryWithURL:[NSURL fileURLWithPath:path] error:&err];
+        NSString *compiled = [[path stringByDeletingPathExtension] stringByAppendingPathExtension:@"binary.metallib"];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:compiled]) {
+            auto archiveDescriptor = [MTLBinaryArchiveDescriptor new];
+            archiveDescriptor.url = [NSURL fileURLWithPath:compiled];
+            archive_ = [device newBinaryArchiveWithDescriptor:archiveDescriptor error:nil];
+        }
         if (!library)
             throw std::runtime_error(err.localizedDescription.UTF8String ?: "Metal library unavailable");
     }
@@ -51,21 +60,17 @@ class Device {
         auto fn = [library newFunctionWithName:[NSString stringWithUTF8String:name]];
         if (!fn)
             throw std::runtime_error(std::string("Missing Metal function ") + name);
-        auto descriptor = [MTLComputePipelineDescriptor new];
-        descriptor.computeFunction = fn;
+        auto descriptor = clothPipelineDescriptor(device, fn);
         NSString *entry = fn.name;
-        if ([entry isEqualToString:@"cloth_vertex_descent_parallel"] || [entry isEqualToString:@"cloth_color_apply"])
-            descriptor.supportIndirectCommandBuffers = YES;
-        if ([entry isEqualToString:@"cloth_vertex_descent_parallel"]) {
-            descriptor.maxTotalThreadsPerThreadgroup = 224;
-            descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
-        } else if ([entry isEqualToString:@"cloth_krylov_group"]) {
-            descriptor.maxTotalThreadsPerThreadgroup = std::min<NSUInteger>(1024, device.maxThreadsPerThreadgroup.width);
-            descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
-        } else if ([entry hasPrefix:@"cloth_"]) {
-            descriptor.maxTotalThreadsPerThreadgroup = 128;
+        id<MTLComputePipelineState> p = nil;
+        if (archive_) {
+            descriptor.binaryArchives = @[archive_];
+            p = [device newComputePipelineStateWithDescriptor:descriptor options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                  reflection:nil error:nil];
+            if (p) ++archiveHits;
+            descriptor.binaryArchives = @[];
         }
-        auto p = [device newComputePipelineStateWithDescriptor:descriptor options:MTLPipelineOptionNone
+        if (!p) p = [device newComputePipelineStateWithDescriptor:descriptor options:MTLPipelineOptionNone
                                                    reflection:nil error:&err];
         if (!p && [entry isEqualToString:@"cloth_krylov_group"] && descriptor.maxTotalThreadsPerThreadgroup > 512) {
             // A device can support a larger group than this specific pipeline can compile.
