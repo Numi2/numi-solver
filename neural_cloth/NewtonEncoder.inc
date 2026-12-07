@@ -29,7 +29,7 @@ void ClothSolver::newton(Command cmd, simd_float2 tolerance) {
     if (assembled) allocateTangent();
     unsigned rowsPerGroup = n_ <= 256 ? 1 : 4;
     simd_uint4 sizes = {n_, config_.counts.w * 12u, unsigned(rowMatrix_.length/16), rowsPerGroup};
-    gpu_.encode(cmd, "cloth_newton_begin", 1, {status_, newtonArgs_, newtonState_, repaired_}, &sizes, sizeof(sizes));
+    gpu_.encode(cmd, "cloth_newton_begin", 1, {status_, newtonArgs_, newtonState_, repaired_, total_}, &sizes, sizeof(sizes));
     unsigned matrixWords = sizes.z;
     // Newton uses tracked buffers. Serial dispatch preserves each dependent field and linear solve.
     auto enc = [cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
@@ -53,7 +53,7 @@ void ClothSolver::newton(Command cmd, simd_float2 tolerance) {
             bind("cloth_field_elements", {x,positions,elements_,pads,padMask_,parts_,padParts_,newtonState_});
             [enc setBytes:&config_ length:sizeof(config_) atIndex:8];
             [enc setBytes:&phase length:sizeof(phase) atIndex:9];
-            [enc dispatchThreads:MTLSizeMake(config_.counts.w,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            dispatch(phase == 2 ? 9 : 8, 32);
         }
         bind("cloth_newton_field", {x, positions, velocity, elements_, offsets_, entries_, pads, pairs_, slots_,
                                     incidence_, degrees_, pins_, g});
@@ -91,7 +91,7 @@ void ClothSolver::newton(Command cmd, simd_float2 tolerance) {
         if (assembled) {
             bind("cloth_tangent_contacts", {candidate, positions, pairs_, slots_, total_, pairResult_, newtonState_});
             [enc setBytes:&config_ length:sizeof(config_) atIndex:7];
-            [enc dispatchThreadgroupsWithIndirectBuffer:total_ indirectBufferOffset:4 threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+            dispatch(10, 64);
         }
         Buffer linearDegrees=degrees_;
         if (assembled && !keepProposalHistory_ && n_>=256) {

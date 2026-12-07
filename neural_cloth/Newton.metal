@@ -5,11 +5,12 @@ struct NewtonState{uint run,active,accepted,pass; float rz,nextRz,h,alpha,energy
 struct Krylov{float4 r,p,d,hp;};
 #include "Tangent.metalh"
 kernel void cloth_newton_begin(device const uint* status [[buffer(0)]],device uint* args [[buffer(1)]],
-     device NewtonState* s [[buffer(2)]],device uint* repaired [[buffer(3)]],constant uint4& sizes [[buffer(4)]],uint id [[thread_position_in_grid]]){
+     device NewtonState* s [[buffer(2)]],device uint* repaired [[buffer(3)]],device const uint* contacts [[buffer(4)]],constant uint4& sizes [[buffer(5)]],uint id [[thread_position_in_grid]]){
     uint run=status[0]==32;*s=NewtonState{};s->run=run;repaired[0]=run;
-    uint groups[8]={(sizes.x+sizes.w-1)/sizes.w,(sizes.x+63)/64,1,(sizes.y+63)/64,(sizes.z+63)/64,
-                    (sizes.x+sizes.w-1)/sizes.w,(sizes.x+63)/64,1};
-    for (uint k=0;k<8;++k) { args[k*3]=run ? groups[k] : 0; args[k*3+1]=args[k*3+2]=1; }
+    uint elementGroups=((sizes.y/12)+31)/32;
+    uint groups[11]={(sizes.x+sizes.w-1)/sizes.w,(sizes.x+63)/64,1,(sizes.y+63)/64,(sizes.z+63)/64,
+                    (sizes.x+sizes.w-1)/sizes.w,(sizes.x+63)/64,1,elementGroups,elementGroups,contacts[1]};
+    for (uint k=0;k<11;++k) { args[k*3]=run ? groups[k] : 0; args[k*3+1]=args[k*3+2]=1; }
 
 }
 // A global Newton probe shares each element configuration across all its
@@ -19,7 +20,7 @@ kernel void cloth_field_elements(device const float4* x [[buffer(0)]],device con
         device const PadCandidates* mask [[buffer(4)]],device float4* elastic [[buffer(5)]],
         device float4* padTerms [[buffer(6)]],device const NewtonState* s [[buffer(7)]],
         constant Config& c [[buffer(8)]],constant uint& phase [[buffer(9)]],uint i [[thread_position_in_grid]]){
-    if(!s->run||(phase==1&&!s->active)||(phase==2&&s->accepted))return;
+    if(i>=c.counts.w||!s->run||(phase==1&&!s->active)||(phase==2&&s->accepted))return;
     Element e=elements[i];bool tri=i<c.counts.y;
     float3 v[4],was[4];
     for(uint k=0;k<(tri?3u:4u);++k){v[k]=x[e.nodes[k]].xyz;was[k]=old[e.nodes[k]].xyz;}
@@ -231,11 +232,11 @@ kernel void cloth_newton_line(device const float4* trial [[buffer(0)]],device co
     E=simd_sum(E);sq=simd_sum(sq);free=simd_sum(free);
     if(E<=s->lastEnergy+1.e-12f && isfinite(sq)){
         for(uint i=lane;i<n;i+=32){x[i]=trial[i];acceptedGradient[i]=grad[i];}
-        if(lane==0){s->rms=sqrt(sq/max(1.f,float(3*free)));s->accepted=1;args[15]=args[18]=args[21]=0;}
+        if(lane==0){s->rms=sqrt(sq/max(1.f,float(3*free)));s->accepted=1;args[15]=args[18]=args[21]=args[27]=0;}
     }
 }
 kernel void cloth_newton_done(device NewtonState* s [[buffer(0)]],device uint* args [[buffer(1)]],device uint* status [[buffer(2)]],
             device const float* receipt [[buffer(3)]],constant float2& tol [[buffer(4)]],uint i [[thread_position_in_grid]]){
-    if(s->run&&s->accepted&&s->rms<=tol.x+tol.y*receipt[0]){s->run=0;s->active=0;status[0]=0;for(uint i=0;i<5;++i)args[i*3]=0;}
-    args[15]=args[0];args[18]=args[3];args[21]=args[6];
+    if(s->run&&s->accepted&&s->rms<=tol.x+tol.y*receipt[0]){s->run=0;s->active=0;status[0]=0;for(uint i=0;i<11;++i)args[i*3]=0;}
+    args[15]=args[0];args[18]=args[3];args[21]=args[6];args[27]=args[24];
 }

@@ -78,7 +78,7 @@ ClothSolver::ClothSolver(Device &gpu, const Mesh &mesh, const std::string &weigh
     total_ = gpu.allocate(16);
     pairResult_ = gpu.allocate(size_t(capacity_) * sizeof(nccloth::PairResult));
     lbCount_ = gpu.allocate(4);
-    newtonArgs_ = gpu.allocate(8 * 3 * sizeof(uint32_t));
+    newtonArgs_ = gpu.allocate(11 * 3 * sizeof(uint32_t));
     newtonState_ = gpu.allocate(64);
     newtonTrial_ = gpu.allocate(n_ * 16);
     newtonGradient_ = gpu.allocate(n_ * 16);
