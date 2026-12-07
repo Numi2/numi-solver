@@ -125,6 +125,16 @@ class Capture {
         for (unsigned i = 0; i < na; ++i)
             out_ << (i ? "," : "") << action[i];
         out_ << "]}";
+        if (!out_)
+            throw std::runtime_error("Could not write cloth recording. Check available storage.");
+    }
+    void finish() {
+        if (!out_.is_open())
+            return;
+        out_ << "]}\n";
+        out_.close();
+        if (!out_)
+            throw std::runtime_error("Could not finish cloth recording. Check available storage.");
     }
     ~Capture() {
         if (out_.is_open())

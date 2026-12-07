@@ -109,6 +109,7 @@ int main(int argc, char **argv) {
                     capture.frame(cloth);
                 }
             }
+            capture.finish();
             auto r = *(Receipt *)cloth.receipt.contents;
             const auto x = (const simd_float4 *)cloth.positions.contents;
             float motion = 0, center = 0, mass = 0, support = 0;
