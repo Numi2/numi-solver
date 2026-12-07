@@ -51,8 +51,10 @@ ClothSolver::ClothSolver(Device &gpu, const Mesh &mesh, const std::string &weigh
     config_.limits.y = 4u * capacity_;
     // One offset per vertex and four ordered corner references per admitted pair.
     const size_t incidenceWords = size_t(n_) + config_.limits.y;
+    // Keep the compact path on small sheets. Extra columns fit within four MiB of scratch.
+    incidenceColumns_ = n_ < 256 ? 32 : std::clamp((1u<<20)/n_/32u,1u,16u)*32u;
     const size_t bytes = pairCapacity * (sizeof(nccloth::Pair) + sizeof(uint32_t) + sizeof(nccloth::PairResult))
-                       + (incidenceWords + 33u * size_t(n_)) * sizeof(uint32_t);
+                       + (incidenceWords + (1u + incidenceColumns_) * size_t(n_)) * sizeof(uint32_t);
     if (bytes > gpu.device.recommendedMaxWorkingSetSize / 3)
         throw std::runtime_error("Cloth contact workspace exceeds the device working set");
     positions = upload(gpu, mesh.rest);
@@ -72,7 +74,7 @@ ClothSolver::ClothSolver(Device &gpu, const Mesh &mesh, const std::string &weigh
     slots_ = gpu.allocate(capacity_ * 4);
     incidence_ = gpu.allocate(incidenceWords * sizeof(uint32_t));
     degrees_ = gpu.allocate(n_ * 4);
-    cornerCursors_ = gpu.allocate(size_t(n_) * 32 * sizeof(uint32_t));
+    cornerCursors_ = gpu.allocate(size_t(n_) * incidenceColumns_ * sizeof(uint32_t));
     total_ = gpu.allocate(16);
     pairResult_ = gpu.allocate(size_t(capacity_) * sizeof(nccloth::PairResult));
     lbCount_ = gpu.allocate(4);
@@ -153,12 +155,32 @@ void ClothSolver::indirect(Command cmd, const char *name, std::initializer_list<
                           threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     [enc endEncoding];
 }
+void encodeContactIncidence(Device &gpu, Command cmd, const nccloth::Config &config,
+                            const IncidenceBuffers &buffers, unsigned columns) {
+    const auto &[pairs,counts,slots,incidence,degrees,total,status,cursors,layout] = buffers;
+    if (columns==32) {
+        gpu.encode(cmd,"cloth_incidence",32,{pairs,counts,slots,incidence,degrees,total,status,cursors,layout},
+                   &config,sizeof(config),32);
+        return;
+    }
+    const unsigned nodes=config.counts.x;
+    gpu.encode(cmd,"cloth_incidence_slots",nodes+config.counts.z,{counts,layout,slots,total},&config,sizeof(config));
+    auto clear=[cmd blitCommandEncoder];
+    [clear fillBuffer:cursors range:NSMakeRange(0,cursors.length) value:0];
+    [clear endEncoding];
+    simd_uint2 rangeMode={columns,0};
+    gpu.encode(cmd,"cloth_incidence_ranges",columns,{pairs,slots,total,cursors,incidence},&rangeMode,sizeof(rangeMode),32);
+    gpu.encode(cmd,"cloth_incidence_prefix",size_t(nodes)*32,{cursors,degrees},&columns,sizeof(columns));
+    gpu.encode(cmd,"cloth_incidence_offsets",32,{degrees,incidence},&nodes,sizeof(nodes),32);
+    rangeMode.y=1;
+    gpu.encode(cmd,"cloth_incidence_ranges",columns,{pairs,slots,total,cursors,incidence},&rangeMode,sizeof(rangeMode),32);
+}
 void ClothSolver::buildPairs(Command cmd) {
     gpu_.encode(cmd, "cloth_packet_bounds", packetBounds_.length / 32, {positions, elements_, edges_, packetBounds_},
                 &config_, sizeof(config_));
     gpu_.encode(cmd, "cloth_pairs", size_t(rows_) * 32, {positions, elements_, edges_, pairs_, counts_, status_, packetBounds_}, &config_,
                 sizeof(config_));
-    if (config_.limits.w & 2u) {
+    if ((config_.limits.w & 2u) || incidenceColumns_>32) {
         if (!pairLayout_) pairLayout_ = gpu_.allocate((size_t(rows_)+4)*sizeof(uint32_t));
         gpu_.encode(cmd,"cloth_pair_layout",32,{counts_,pairLayout_,status_},&config_,sizeof(config_),32);
         auto enc=[cmd computeCommandEncoder];
@@ -170,9 +192,8 @@ void ClothSolver::buildPairs(Command cmd) {
         [enc dispatchThreadgroupsWithIndirectBuffer:pairLayout_ indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(32,1,1)];
         [enc endEncoding];
     }
-    gpu_.encode(cmd, "cloth_incidence", 32, {pairs_, counts_, slots_, incidence_, degrees_, total_, status_,
-                cornerCursors_, pairLayout_ ?: counts_},
-                &config_, sizeof(config_), 32);
+    encodeContactIncidence(gpu_,cmd,config_,{pairs_,counts_,slots_,incidence_,degrees_,total_,status_,
+                                           cornerCursors_,pairLayout_ ?: counts_},incidenceColumns_);
 }
 void ClothSolver::precondition(Command cmd, unsigned mode) {
     auto enc = [cmd computeCommandEncoder];

@@ -1,4 +1,4 @@
-#include "ClothMesh.hpp"
+#include "ClothSolver.hpp"
 #include <cstring>
 #include <iomanip>
 #include <iostream>
@@ -11,7 +11,7 @@ static bool samePair(const Pair &a, const Pair &b) {
          !memcmp(&a.normalPrior, &b.normalPrior, sizeof(a.normalPrior)) &&
          a.strength == b.strength;
 }
-static void checkCornerLists(Device &gpu) {
+static void checkCornerLists(Device &gpu, unsigned columns) {
   constexpr unsigned nodes = 12, rowLimit = 96, pairCapacity = nodes * rowLimit;
   std::vector<Pair> records(pairCapacity);
   for (unsigned i = 0; i < pairCapacity; ++i)
@@ -21,14 +21,15 @@ static void checkCornerLists(Device &gpu) {
   auto slots = gpu.allocate(pairCapacity*sizeof(unsigned));
   auto lists = gpu.allocate((nodes+4*pairCapacity)*sizeof(unsigned));
   auto degrees = gpu.allocate(nodes*sizeof(unsigned)), total = gpu.allocate(4*sizeof(unsigned));
-  auto cursors = gpu.allocate(32*nodes*sizeof(unsigned)), status = gpu.allocate(sizeof(unsigned));
+  auto layout = gpu.allocate((nodes+4)*sizeof(unsigned));
+  auto cursors = gpu.allocate(columns*nodes*sizeof(unsigned)), status = gpu.allocate(sizeof(unsigned));
   auto queue = [gpu.device newCommandQueue];
   // Reuse the same storage across dense, empty and deliberately insufficient pools.
-  for (unsigned test : {0u,1u,2u,0u}) {
+  for (unsigned test : {0u,1u,2u,3u,0u}) {
     std::vector<std::vector<unsigned>> expected(nodes);
     std::vector<unsigned> expectedSlots;
     for (unsigned row = 0; row < nodes; ++row) {
-      unsigned count = test==1 ? 0 : ((row%3==0) ? 0 : rowLimit-row);
+      unsigned count = test==3 ? unsigned(row==nodes-1) : (test==1 || row%3==0 ? 0 : rowLimit-row);
       static_cast<unsigned *>(counts.contents)[row] = count;
       for (unsigned j=0; j<count; ++j) {
         unsigned slot=row*rowLimit+j,index=expectedSlots.size();
@@ -42,7 +43,9 @@ static void checkCornerLists(Device &gpu) {
     config.limits.y=test==2 ? 4 : 4*pairCapacity;
     *static_cast<unsigned *>(status.contents)=0;
     auto cmd=[queue commandBuffer];
-    gpu.encode(cmd,"cloth_incidence",32,{pairs,counts,slots,lists,degrees,total,status,cursors,counts},&config,sizeof(config),32);
+    if (columns>32)
+      gpu.encode(cmd,"cloth_pair_layout",32,{counts,layout,status},&config,sizeof(config),32);
+    encodeContactIncidence(gpu,cmd,config,{pairs,counts,slots,lists,degrees,total,status,cursors,layout},columns);
     [cmd commit]; [cmd waitUntilCompleted];
     auto sizes=static_cast<const unsigned *>(degrees.contents);
     auto indices=static_cast<const unsigned *>(lists.contents);
@@ -77,7 +80,7 @@ static void checkPackedPairs(Device &gpu, Config c, Buffer x, Buffer faces, Buff
     auto pairs=gpu.allocate(size_t(capacity)*sizeof(Pair)), counts=gpu.allocate(rows*4);
     auto layout=gpu.allocate((rows+4)*4), status=gpu.allocate(4);
     auto slots=gpu.allocate(capacity*4), lists=gpu.allocate((nodes+4*capacity)*4);
-    auto degrees=gpu.allocate(nodes*4), total=gpu.allocate(16), cursors=gpu.allocate(nodes*32*4);
+    auto degrees=gpu.allocate(nodes*4), total=gpu.allocate(16), cursors=gpu.allocate(nodes*256*4);
     auto cmd=[queue commandBuffer];
     gpu.encode(cmd,"cloth_pairs",size_t(rows)*32,{x,faces,edges,pairs,counts,status,boxes},&c,sizeof(c));
     gpu.encode(cmd,"cloth_pair_layout",32,{counts,layout,status},&c,sizeof(c),32);
@@ -88,7 +91,7 @@ static void checkPackedPairs(Device &gpu, Config c, Buffer x, Buffer faces, Buff
     [enc setBytes:&c length:sizeof(c) atIndex:index];
     [enc dispatchThreadgroupsWithIndirectBuffer:layout indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(32,1,1)];
     [enc endEncoding];
-    gpu.encode(cmd,"cloth_incidence",32,{pairs,counts,slots,lists,degrees,total,status,cursors,layout},&c,sizeof(c),32);
+    encodeContactIncidence(gpu,cmd,c,{pairs,counts,slots,lists,degrees,total,status,cursors,layout},256);
     [cmd commit]; [cmd waitUntilCompleted];
     const bool full=reference.size()>capacity;
     if (cmd.error || static_cast<const unsigned *>(layout.contents)[3]!=(full ? 2u : 1u) ||
@@ -98,6 +101,19 @@ static void checkPackedPairs(Device &gpu, Config c, Buffer x, Buffer faces, Buff
     if (!full) {
       const auto records=static_cast<const Pair *>(pairs.contents);
       const auto ordered=static_cast<const unsigned *>(slots.contents);
+      std::vector<std::vector<unsigned>> expected(nodes);
+      for (unsigned i=0;i<reference.size();++i)
+        for (unsigned corner=0;corner<4;++corner)
+          expected[reference[i].nodes[corner]].push_back(4*i+corner);
+      auto sizes=static_cast<const unsigned *>(degrees.contents);
+      auto list=static_cast<const unsigned *>(lists.contents);
+      unsigned next=nodes;
+      for (unsigned node=0;node<nodes;++node) {
+        if (sizes[node]!=expected[node].size() || (sizes[node] && (list[node]!=next ||
+            !std::equal(expected[node].begin(),expected[node].end(),list+next))))
+          throw std::runtime_error("Packed contact corners differ from the ordered reference");
+        next+=sizes[node];
+      }
       unsigned k=0;
       for (unsigned row=0; row<rows; ++row) {
         for (unsigned j=0; j<referenceCounts[row]; ++j,++k) {
@@ -193,7 +209,7 @@ int main(int argc, char **argv) {
       if (side < 3 || side > 48)
         throw std::runtime_error("Invalid mesh size");
       Device gpu(MTLCreateSystemDefaultDevice(), @(argv[1]));
-      checkCornerLists(gpu);
+      for (unsigned columns : {32u,64u,448u,512u}) checkCornerLists(gpu,columns);
       std::unique_ptr<Device> previous;
       if (argc == 4)
         previous = std::make_unique<Device>(gpu.device, @(argv[3]));

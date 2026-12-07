@@ -11,13 +11,19 @@ struct Receipt {
     float pad;
 };
 enum class ProposalMode { configurable, fixedTangent };
+struct IncidenceBuffers {
+    Buffer pairs, counts, slots, incidence, degrees, total, status, cursors, layout;
+};
+void encodeContactIncidence(Device &gpu, Command cmd, const nccloth::Config &config,
+                            const IncidenceBuffers &buffers, unsigned columns);
+
 class ClothSolver {
     bool keepProposalHistory_ = true;
     Device &gpu_;
     std::optional<Optimizer> net_;
     Buffer pins_;
     nccloth::Config config_;
-    unsigned n_, rows_, capacity_;
+    unsigned n_, rows_, capacity_, incidenceColumns_;
     Buffer elements_, edges_, parts_, offsets_, entries_, diagonal_, pairs_, counts_, slots_, incidence_, degrees_;
     Buffer pairLayout_, cornerCursors_, packetBounds_, total_, pairResult_, status_, iter_, gradient_, trialGradient_, jacobi_, choice_, delta_, fraction_,
         before_, oldScale_;

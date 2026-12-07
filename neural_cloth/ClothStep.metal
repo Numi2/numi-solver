@@ -152,7 +152,7 @@ kernel void cloth_pair_layout(device const uint* counts [[buffer(0)]], device ui
         else total+=block;
     }
     if (lane==0) {
-        if (full) fail(status,PairOverflow);
+        if (full) fail(status,(c.limits.w & 2u) ? PairOverflow : IncidenceOverflow);
         layout[0]=spill && !full ? rows : 0;
         layout[1]=layout[2]=1;
         layout[3]=full ? 2 : uint(spill);
@@ -229,6 +229,63 @@ kernel void cloth_incidence(device const Pair* rows [[buffer(0)]],device const u
         }
     }
 }
+// The pooled layout gives every query a stable offset. Splitting that ordered
+// stream into contiguous ranges lets independent GPU threads build adjacency.
+kernel void cloth_incidence_slots(device const uint* counts [[buffer(0)]], device const uint* layout [[buffer(1)]],
+        device uint* slots [[buffer(2)]], device uint* total [[buffer(3)]],
+        constant Config& c [[buffer(4)]], uint row [[thread_position_in_grid]]) {
+    uint rows=c.counts.x+c.counts.z;
+    if (row>=rows) return;
+    uint length=layout[3]==2 ? 0 : counts[row];
+    uint start=layout[4+row], source=layout[3]==1 ? start : row*c.limits.x;
+    for (uint i=0;i<length;++i) slots[start+i]=source+i;
+    if (row==rows-1) {
+        uint size=layout[3]==2 ? 0 : start+length;
+        total[0]=size; total[1]=(size+63)/64; total[2]=total[3]=1;
+    }
+}
+
+// One thread owns each histogram column. Traversing the same range twice
+// gives each corner its original pair order even when vertices repeat.
+kernel void cloth_incidence_ranges(device const Pair* pairs [[buffer(0)]], device const uint* slots [[buffer(1)]],
+        device const uint* total [[buffer(2)]], device uint* cursors [[buffer(3)]], device uint* incidence [[buffer(4)]],
+        constant uint2& mode [[buffer(5)]], uint column [[thread_position_in_grid]]) {
+    uint columns=mode.x;
+    if (column>=columns) return;
+    uint size=total[0], width=(size+columns-1)/columns;
+    uint begin=min(column*width,size), end=min(begin+width,size);
+    for (uint pair=begin;pair<end;++pair) {
+        uint4 nodes=pairs[slots[pair]].nodes;
+        for (uint corner=0;corner<4;++corner) {
+            uint node=nodes[corner];
+            uint offset=cursors[node*columns+column]++;
+            if (mode.y) incidence[incidence[node]+offset]=4*pair+corner;
+        }
+    }
+}
+
+kernel void cloth_incidence_prefix(device uint* cursors [[buffer(0)]], device uint* degrees [[buffer(1)]],
+        constant uint& columns [[buffer(2)]], uint tid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint node=tid/32, previous=0;
+    for (uint base=0;base<columns;base+=32) {
+        uint index=node*columns+base+lane, length=cursors[index];
+        cursors[index]=previous+simd_prefix_exclusive_sum(length);
+        previous+=simd_sum(length);
+    }
+    if (lane==0) degrees[node]=previous;
+}
+
+kernel void cloth_incidence_offsets(device const uint* degrees [[buffer(0)]], device uint* incidence [[buffer(1)]],
+        constant uint& nodes [[buffer(2)]], uint lane [[thread_index_in_simdgroup]]) {
+    uint start=nodes;
+    for (uint base=0;base<nodes;base+=32) {
+        uint node=base+lane, length=node<nodes ? degrees[node] : 0;
+        uint relative=simd_prefix_exclusive_sum(length);
+        if (node<nodes) incidence[node]=start+relative;
+        start+=simd_sum(length);
+    }
+}
+
 kernel void cloth_pair_force(device const float4* x [[buffer(0)]],device const float4* old [[buffer(1)]],
                              device const Pair* pairs [[buffer(2)]],device const uint* slots [[buffer(3)]],
                              device const uint* total [[buffer(4)]],device PairResult* out [[buffer(5)]],
