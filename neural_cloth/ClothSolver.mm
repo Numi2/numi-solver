@@ -27,7 +27,7 @@ ClothSolver::ClothSolver(Device &gpu, const Mesh &mesh, const std::string &weigh
         pins_ = net_->pins;
     }
     config_ = {{n_, mesh.triangles, (unsigned)mesh.edges.size(), (unsigned)mesh.elements.size()},
-               {pairsPerQuery, 384, iterations, 0},
+               {pairsPerQuery, 0, iterations, 0},
                {dt, .0015f, 180, .5f},
                {0, -9.81f, .010f, 1.e-4f}};
     std::vector<uint32_t> byColor;
@@ -44,9 +44,15 @@ ClothSolver::ClothSolver(Device &gpu, const Mesh &mesh, const std::string &weigh
     stableEpoch_ = gpu.allocate(n_ * sizeof(uint32_t));
     repairDispatch_ = gpu.allocate((mesh.colorCount * 6 + 3) * 4);
     repaired_ = gpu.allocate(4);
-    capacity_ = rows_ * config_.limits.x;
-    size_t bytes =
-        size_t(capacity_) * (sizeof(nccloth::Pair) + 4 + sizeof(nccloth::PairResult)) + size_t(n_) * 384 * 4;
+    const size_t pairCapacity = size_t(rows_) * pairsPerQuery;
+    if (pairCapacity > (UINT32_MAX - n_) / 4u)
+        throw std::runtime_error("Cloth contact indices exceed the device index range");
+    capacity_ = static_cast<unsigned>(pairCapacity);
+    config_.limits.y = 4u * capacity_;
+    // One offset per vertex and four ordered corner references per admitted pair.
+    const size_t incidenceWords = size_t(n_) + config_.limits.y;
+    const size_t bytes = pairCapacity * (sizeof(nccloth::Pair) + sizeof(uint32_t) + sizeof(nccloth::PairResult))
+                       + (incidenceWords + 33u * size_t(n_)) * sizeof(uint32_t);
     if (bytes > gpu.device.recommendedMaxWorkingSetSize / 3)
         throw std::runtime_error("Cloth contact workspace exceeds the device working set");
     positions = upload(gpu, mesh.rest);
@@ -64,8 +70,9 @@ ClothSolver::ClothSolver(Device &gpu, const Mesh &mesh, const std::string &weigh
     pairs_ = gpu.allocate(size_t(capacity_) * sizeof(nccloth::Pair));
     counts_ = gpu.allocate(rows_ * 4);
     slots_ = gpu.allocate(capacity_ * 4);
-    incidence_ = gpu.allocate(size_t(n_) * config_.limits.y * 4);
+    incidence_ = gpu.allocate(incidenceWords * sizeof(uint32_t));
     degrees_ = gpu.allocate(n_ * 4);
+    cornerCursors_ = gpu.allocate(size_t(n_) * 32 * sizeof(uint32_t));
     total_ = gpu.allocate(16);
     pairResult_ = gpu.allocate(size_t(capacity_) * sizeof(nccloth::PairResult));
     lbCount_ = gpu.allocate(4);
@@ -151,7 +158,20 @@ void ClothSolver::buildPairs(Command cmd) {
                 &config_, sizeof(config_));
     gpu_.encode(cmd, "cloth_pairs", size_t(rows_) * 32, {positions, elements_, edges_, pairs_, counts_, status_, packetBounds_}, &config_,
                 sizeof(config_));
-    gpu_.encode(cmd, "cloth_incidence", 32, {pairs_, counts_, slots_, incidence_, degrees_, total_, status_},
+    if (config_.limits.w & 2u) {
+        if (!pairLayout_) pairLayout_ = gpu_.allocate((size_t(rows_)+4)*sizeof(uint32_t));
+        gpu_.encode(cmd,"cloth_pair_layout",32,{counts_,pairLayout_,status_},&config_,sizeof(config_),32);
+        auto enc=[cmd computeCommandEncoder];
+        [enc setComputePipelineState:gpu_.pipeline("cloth_pairs_packed")];
+        unsigned index=0;
+        for (Buffer b : {positions,elements_,edges_,pairs_,counts_,status_,packetBounds_,pairLayout_})
+            [enc setBuffer:b offset:0 atIndex:index++];
+        [enc setBytes:&config_ length:sizeof(config_) atIndex:index];
+        [enc dispatchThreadgroupsWithIndirectBuffer:pairLayout_ indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+        [enc endEncoding];
+    }
+    gpu_.encode(cmd, "cloth_incidence", 32, {pairs_, counts_, slots_, incidence_, degrees_, total_, status_,
+                cornerCursors_, pairLayout_ ?: counts_},
                 &config_, sizeof(config_), 32);
 }
 void ClothSolver::precondition(Command cmd, unsigned mode) {

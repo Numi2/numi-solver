@@ -19,7 +19,7 @@ class ClothSolver {
     nccloth::Config config_;
     unsigned n_, rows_, capacity_;
     Buffer elements_, edges_, parts_, offsets_, entries_, diagonal_, pairs_, counts_, slots_, incidence_, degrees_;
-    Buffer packetBounds_, total_, pairResult_, status_, iter_, gradient_, trialGradient_, jacobi_, choice_, delta_, fraction_,
+    Buffer pairLayout_, cornerCursors_, packetBounds_, total_, pairResult_, status_, iter_, gradient_, trialGradient_, jacobi_, choice_, delta_, fraction_,
         before_, oldScale_;
     std::vector<uint32_t> colorOffsets_;
     Buffer motionEpoch_, stableEpoch_;
@@ -62,6 +62,8 @@ class ClothSolver {
     // Build the collision graph for the current positions without stepping. Its status
     // must be consumed by the next prepare on the same geometry after this command completes.
     Buffer prepareContacts(Command cmd);
+    // Retain the total row budget but allow dense query rows to share its capacity.
+    void usePooledPairBudget() { config_.limits.w |= 2u; }
     void prepare(Command cmd, bool numerical, float absRms = 1.e-3f, float relRms = .03f,
                  Buffer preparedContactStatus = nil);
     void commit(Command cmd);

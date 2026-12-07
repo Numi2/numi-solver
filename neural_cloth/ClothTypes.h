@@ -4,7 +4,7 @@ namespace nccloth {
 enum : unsigned { packetWidth = 8 };
 struct Config {
     U counts;   // vertices, triangles, edges, all elastic elements
-    U limits;   // pairs per query, incidence per vertex, iterations, exhaustive reference scan
+    U limits;   // pairs per query, total corner capacity, iterations, flags: exhaustive scan (1), pooled query budget (2)
     Q material; // time step, cloth skin, contact stiffness N/m, friction
     Q world;    // plane height, gravity z, trust radius per step, friction smoothing m
 };

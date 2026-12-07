@@ -44,10 +44,11 @@ inline uint overlappingPackets(device const float4* boxes, uint offset, uint pac
     }
     return simd_or(hit ? (1u<<lane) : 0u);
 }
-kernel void cloth_pairs(device const float4* x [[buffer(0)]],device const Element* elems [[buffer(1)]],
-                        device const uint2* edges [[buffer(2)]],device Pair* pairs [[buffer(3)]],
-                        device uint* counts [[buffer(4)]],device atomic_uint* status [[buffer(5)]],
-                        device const float4* boxes [[buffer(6)]],constant Config& cfg [[buffer(7)]],uint tid [[thread_position_in_grid]],uint lane [[thread_index_in_simdgroup]]){
+template<bool packed>
+inline void collectPairs(device const float4* x, device const Element* elems, device const uint2* edges,
+                         device Pair* pairs, device uint* counts, device atomic_uint* status,
+                         device const float4* boxes, constant Config& cfg, device const uint* layout,
+                         uint tid,uint lane) {
     uint row=tid/32;
     uint n=cfg.counts.x, found=0;bool vt=row<n;
     uint2 a=vt?uint2(row):edges[row-n];
@@ -59,10 +60,11 @@ kernel void cloth_pairs(device const float4* x [[buffer(0)]],device const Elemen
     // One SIMD group owns a query. A prefix sum preserves canonical feature order.
     static_assert(packetWidth==8, "One SIMD group covers four cloth packets");
     const uint lastPacket=(last+packetWidth-1)/packetWidth;
+    const bool fixedRow = !packed && !(cfg.limits.w & 2u);
     bool exhausted=false;
     for(uint basePacket=first/packetWidth;basePacket<lastPacket && !exhausted;basePacket+=32) {
         uint active=overlappingPackets(boxes,vt?0:facePackets,basePacket+lane,lastPacket,
-                                       lo,hi,margin,false,cfg.limits.w!=0,lane);
+                                       lo,hi,margin,false,(cfg.limits.w&1u)!=0,lane);
         while(active) {
             uint chunk=ctz(active)&~3u;
             uint four=(active>>chunk)&15u;
@@ -89,18 +91,20 @@ kernel void cloth_pairs(device const float4* x [[buffer(0)]],device const Elemen
             }while(false);
             uint pos=found+simd_prefix_exclusive_sum(uint(keep));
             uint overflow=simd_min(keep && pos>=cfg.limits.x ? lane : 32u);
-            if(invalid && lane<overflow)fail(status,InitialIntersection);
+            if(invalid && (!fixedRow || lane<overflow))fail(status,InitialIntersection);
             if(keep){
-                if(pos<cfg.limits.x)pairs[row*cfg.limits.x+pos]=pair;
-                else fail(status,PairOverflow);
+                if(packed)pairs[layout[4+row]+pos]=pair;
+                else if(pos<cfg.limits.x)pairs[row*cfg.limits.x+pos]=pair;
+                else if(fixedRow)fail(status,PairOverflow);
             }
-            found=min(cfg.limits.x,found+simd_sum(uint(keep)));
-            if(overflow<32u){exhausted=true;break;}
+            found+=simd_sum(uint(keep));
+            if(fixedRow)found=min(cfg.limits.x,found);
+            if(fixedRow && overflow<32u){exhausted=true;break;}
         }
     }
-    if(!vt) for(uint basePacket=0;basePacket<facePackets;basePacket+=32) {
+    if(!packed && !vt) for(uint basePacket=0;basePacket<facePackets;basePacket+=32) {
         uint active=overlappingPackets(boxes,0,basePacket+lane,facePackets,
-                                       lo,hi,0,true,cfg.limits.w!=0,lane);
+                                       lo,hi,0,true,(cfg.limits.w&1u)!=0,lane);
         while(active) {
             uint chunk=ctz(active)&~3u;
             uint four=(active>>chunk)&15u;
@@ -120,36 +124,110 @@ kernel void cloth_pairs(device const float4* x [[buffer(0)]],device const Elemen
     }
     if(lane==0)counts[row]=found;
 }
+kernel void cloth_pairs(device const float4* x [[buffer(0)]],device const Element* elems [[buffer(1)]],
+                        device const uint2* edges [[buffer(2)]],device Pair* pairs [[buffer(3)]],
+                        device uint* counts [[buffer(4)]],device atomic_uint* status [[buffer(5)]],
+                        device const float4* boxes [[buffer(6)]],constant Config& cfg [[buffer(7)]],uint tid [[thread_position_in_grid]],uint lane [[thread_index_in_simdgroup]]){
+    collectPairs<false>(x,elems,edges,pairs,counts,status,boxes,cfg,nullptr,tid,lane);
+}
+kernel void cloth_pairs_packed(device const float4* x [[buffer(0)]],device const Element* elems [[buffer(1)]],
+                        device const uint2* edges [[buffer(2)]],device Pair* pairs [[buffer(3)]],
+                        device uint* counts [[buffer(4)]],device atomic_uint* status [[buffer(5)]],
+                        device const float4* boxes [[buffer(6)]],device const uint* layout [[buffer(7)]],constant Config& cfg [[buffer(8)]],uint tid [[thread_position_in_grid]],uint lane [[thread_index_in_simdgroup]]){
+    collectPairs<true>(x,elems,edges,pairs,counts,status,boxes,cfg,layout,tid,lane);
+}
+// Most steps keep their fixed row slots. When a row outgrows its share, the
+// second traversal writes the same canonical pairs into one contiguous pool.
+kernel void cloth_pair_layout(device const uint* counts [[buffer(0)]], device uint* layout [[buffer(1)]],
+                              device atomic_uint* status [[buffer(2)]], constant Config& c [[buffer(3)]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+    uint rows=c.counts.x+c.counts.z, capacity=c.limits.y/4, total=0;
+    bool spill=false, full=false;
+    for (uint base=0; base<rows; base+=32) {
+        uint row=base+lane, length=row<rows ? counts[row] : 0;
+        uint offset=simd_prefix_exclusive_sum(length), block=simd_sum(length);
+        if (row<rows) layout[4+row]=total+offset;
+        spill |= simd_any(length>c.limits.x);
+        if (block>capacity-total) full=true;
+        else total+=block;
+    }
+    if (lane==0) {
+        if (full) fail(status,PairOverflow);
+        layout[0]=spill && !full ? rows : 0;
+        layout[1]=layout[2]=1;
+        layout[3]=full ? 2 : uint(spill);
+    }
+}
 // Compact active pairs in stable query/feature order. The incidence lists are
-// filled serially in this same order to keep the contact sums reproducible.
+// filled in this same order to keep the contact sums reproducible.
 kernel void cloth_incidence(device const Pair* rows [[buffer(0)]],device const uint* counts [[buffer(1)]],
                             device uint* slots [[buffer(2)]],device uint* incidence [[buffer(3)]],
                             device uint* degrees [[buffer(4)]],device uint* count [[buffer(5)]],
-                            device atomic_uint* status [[buffer(6)]],constant Config& c [[buffer(7)]],
+                            device atomic_uint* status [[buffer(6)]],device uint* cursors [[buffer(7)]],
+                            device const uint* layout [[buffer(8)]],constant Config& c [[buffer(9)]],
                             uint tid [[thread_position_in_grid]]){
     // One SIMD group compacts contact features in their original row order.
     // The final scatter uses the same corner order as the force and CCD sums.
-    for(uint v=tid;v<c.counts.x;v+=32)degrees[v]=0;
     uint total=0;
     const uint rowCount=c.counts.x+c.counts.z;
+    uint packed=(c.limits.w&2u) ? layout[3] : 0;
+    if (packed==2) {
+        for(uint node=tid; node<c.counts.x; node+=32) degrees[node]=0;
+        if(tid==0) { count[0]=count[1]=0; count[2]=count[3]=1; }
+        return;
+    }
     for(uint base=0;base<rowCount;base+=32){
         uint row=base+tid, length=row<rowCount?counts[row]:0;
         uint start=total+simd_prefix_exclusive_sum(length);
-        for(uint j=0;j<length;++j)slots[start+j]=row*c.limits.x+j;
+        for(uint j=0;j<length;++j)slots[start+j]=(packed ? start : row*c.limits.x)+j;
         total+=simd_sum(length);
     }
     simdgroup_barrier(mem_flags::mem_device);
-    if(tid)return;
-    for(uint index=0;index<total;++index){
-        uint4 nodes=rows[slots[index]].nodes;
-        for(uint k=0;k<4;++k){
-            uint v=nodes[k],degree=degrees[v];
-            if(degree<c.limits.y){incidence[v*c.limits.y+degree]=4*index+k;degrees[v]=degree+1;}
-            else fail(status,IncidenceOverflow);
+    if (total > c.limits.y / 4) {
+        for (uint node = tid; node < c.counts.x; node += 32) degrees[node] = 0;
+        if (tid == 0) {
+            fail(status, IncidenceOverflow);
+            count[0] = count[1] = 0;
+            count[2] = count[3] = 1;
+        }
+        return;
+    }
+    if (tid == 0) {
+        count[0] = total;
+        count[1] = (total+63)/64;
+        count[2] = count[3] = 1;
+    }
+    if (!total) {
+        for (uint node = tid; node < c.counts.x; node += 32) degrees[node] = 0;
+        return;
+    }
+    // Each SIMD lane owns a consecutive range of pairs and a private histogram
+    // column. Prefixing the columns preserves the exact serial pair/corner order.
+    const uint span = (total+31)/32;
+    const uint begin = min(tid*span,total), end = min(begin+span,total);
+    for (uint node = 0; node < c.counts.x; ++node) cursors[32*node+tid] = 0;
+    for (uint index = begin; index < end; ++index) {
+        uint4 nodes = rows[slots[index]].nodes;
+        for (uint k = 0; k < 4; ++k) ++cursors[32*nodes[k]+tid];
+    }
+    uint start = c.counts.x;
+    for (uint node = 0; node < c.counts.x; ++node) {
+        uint size = cursors[32*node+tid];
+        uint offset = simd_prefix_exclusive_sum(size), degree = simd_sum(size);
+        if (tid == 0) {
+            incidence[node] = start;
+            degrees[node] = degree;
+        }
+        cursors[32*node+tid] = start+offset;
+        start += degree;
+    }
+    for (uint index = begin; index < end; ++index) {
+        uint4 nodes = rows[slots[index]].nodes;
+        for (uint k = 0; k < 4; ++k) {
+            uint dst = cursors[32*nodes[k]+tid]++;
+            incidence[dst] = 4*index+k;
         }
     }
-    count[0]=total;
-    count[1]=(total+63)/64;count[2]=1;count[3]=1;
 }
 kernel void cloth_pair_force(device const float4* x [[buffer(0)]],device const float4* old [[buffer(1)]],
                              device const Pair* pairs [[buffer(2)]],device const uint* slots [[buffer(3)]],
@@ -200,7 +278,7 @@ kernel void cloth_gradient(device const float4* x [[buffer(0)]],device const flo
     for(uint j=offsets[i];j<offsets[i+1];++j){uint key=entries[j];float4 p=parts[key];
         if(key/4<c.counts.y){uint k=6*(key/4)+key%4;p+=padParts[k]+padParts[k+3];}
         g+=p.xyz;energy+=p.w;}
-    for(uint j=0;j<degrees[i];++j){uint key=incidence[i*c.limits.y+j];auto p=pairs[key/4];uint k=key%4;
+    for(uint j=0;j<degrees[i];++j){uint key=incidence[incidence[i]+j];auto p=pairs[key/4];uint k=key%4;
         g+=p.weights[k]*p.grad.xyz+p.slipWeights[k]*p.slip.xyz;if(k==0)energy+=p.grad.w+p.slip.w;}
     // Project the residual onto the feasible tangent cone at the hard table.
     // A positive derivative at the lower bound is balanced by the normal reaction.

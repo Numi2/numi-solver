@@ -66,7 +66,7 @@ kernel void cloth_vertex_descent_parallel(device float4* x [[buffer(0)]],device 
             if(element>=c.counts.y)changed=max(changed,moved[ids.w]);
         }
         for(uint k=lane;k<degrees[i];k+=32){
-            uint4 ids=pairs[slots[incidence[i*c.limits.y+k]/4]].nodes;
+            uint4 ids=pairs[slots[incidence[incidence[i]+k]/4]].nodes;
             changed=max(changed,max(max(moved[ids.x],moved[ids.y]),max(moved[ids.z],moved[ids.w])));
         }
         if(simd_max(changed)<=stable[i]){

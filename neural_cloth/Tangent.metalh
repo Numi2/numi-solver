@@ -88,7 +88,7 @@ inline void tangentRow(device const float4* x,device const float4* old,
         hp+=matrix[3*k].xyz*p.x+matrix[3*k+1].xyz*p.y+matrix[3*k+2].xyz*p.z;
     }
     for(uint k=lane;k<degrees[i];k+=32){
-        uint key=incidence[i*c.limits.y+k],corner=key%4;auto h=blocks[key/4];
+        uint key=incidence[incidence[i]+k],corner=key%4;auto h=blocks[key/4];
         if(!h.slipWeights.x)continue;
         Pair a=pairs[slots[key/4]];float3 p=0;
         for(uint q=0;q<4;++q)p+=a.weights[q]*directionAt(cg,a.nodes[q]);
