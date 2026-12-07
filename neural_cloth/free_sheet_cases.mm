@@ -1,6 +1,43 @@
 #include "ClothSolver.hpp"
 #include <iostream>
+#include <cstring>
 using namespace nc;
+// The fixed tangent solver must keep the same accepted state without the neural
+// weights and per-vertex proposal storage used by the configurable solver.
+static void verifyFixedTangent(id<MTLDevice> metal, NSString *library, const char *weights) {
+  Device generalDevice(metal, library), fixedDevice(metal, library);
+  auto mesh = square(11, .4f, {});
+  ClothSolver general(generalDevice, mesh, weights, 4, 1.f / 300);
+  general.useFixedTangentMode();
+  ClothSolver fixed(fixedDevice, mesh, weights, 4, 1.f / 300, 96, ProposalMode::fixedTangent);
+  if (@available(macOS 15.0, iOS 18.0, *)) {
+    if (generalDevice.residency && fixedDevice.residency) {
+      [generalDevice.residency commit];
+      [fixedDevice.residency commit];
+      // The checkpoint alone contains 113,574 single-precision weights.
+      if (generalDevice.residency.allocatedSize < fixedDevice.residency.allocatedSize + 113574 * sizeof(float))
+        throw std::runtime_error("Fixed tangent retained the proposal workspace");
+    }
+  }
+  auto queue = [metal newCommandQueue];
+  for (bool disturb : {false, true}) {
+    if (disturb) {
+      static_cast<simd_float4 *>(general.positions.contents)[0].z += .001f;
+      static_cast<simd_float4 *>(fixed.positions.contents)[0].z += .001f;
+    }
+    bool translated = general.advance(queue, false, .0005f, .03f);
+    if (fixed.advance(queue, false, .0005f, .03f) != translated || translated == disturb)
+      throw std::runtime_error("Fixed tangent selected a different integration path");
+    for (auto [a, b] : {std::pair<Buffer, Buffer>{general.positions, fixed.positions},
+                        {general.velocity, fixed.velocity}, {general.reactions, fixed.reactions},
+                        {general.receipt, fixed.receipt}}) {
+      if (a.length != b.length || std::memcmp(a.contents, b.contents, a.length))
+        throw std::runtime_error("Fixed tangent changed the accepted state");
+    }
+    if (static_cast<Receipt *>(fixed.receipt.contents)->status)
+      throw std::runtime_error("Fixed tangent failed the reference step");
+  }
+}
 int main(int argc, char **argv) {
   @autoreleasepool {
     try {
@@ -8,6 +45,7 @@ int main(int argc, char **argv) {
         throw std::runtime_error(
             "Expected Metal library and optimizer checkpoint");
       Device gpu(MTLCreateSystemDefaultDevice(), @(argv[1]));
+      verifyFixedTangent(gpu.device, @(argv[1]), argv[2]);
       auto queue = [gpu.device newCommandQueue];
       for (std::string scene : {"clear", "disturbed", "moving", "pad", "floor",
                                 "pinned", "strained", "cross"}) {
