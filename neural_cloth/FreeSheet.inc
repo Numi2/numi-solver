@@ -18,7 +18,7 @@ bool ClothSolver::translateFreeSheet(float absolute, float relative) {
       std::min(z, next) <= config_.world.x + config_.material.y ||
       std::abs(dz) >= config_.world.z)
     return false;
-  auto pins = static_cast<const uint32_t *>(net_.pins.contents);
+  auto pins = static_cast<const uint32_t *>(pins_.contents);
   for (unsigned i = 0; i < n_; ++i) {
     if (pins[i] || !std::isfinite(x[i].w) || x[i].w <= 0 ||
         x[i].x != ref[i].x || x[i].y != ref[i].y || x[i].w != ref[i].w ||
@@ -139,8 +139,10 @@ bool ClothSolver::translateFreeSheet(float absolute, float relative) {
     trial[i] = x[i];
     v[i] = Q{0, 0, dz / dt, 0};
   }
-  memcpy(hist_.gradient.contents, residual, n_ * sizeof(Q));
-  memset(hist_.applied.contents, 0, hist_.applied.length);
+  if (keepProposalHistory_) {
+    memcpy(hist_.gradient.contents, residual, n_ * sizeof(Q));
+    memset(hist_.applied.contents, 0, hist_.applied.length);
+  }
   memset(reactions.contents, 0, reactions.length);
   *static_cast<uint32_t *>(status_.contents) = 0;
   *static_cast<uint32_t *>(repaired_.contents) = 0;

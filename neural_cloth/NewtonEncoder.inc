@@ -56,7 +56,7 @@ void ClothSolver::newton(Command cmd, simd_float2 tolerance) {
             [enc dispatchThreads:MTLSizeMake(config_.counts.w,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
         }
         bind("cloth_newton_field", {x, positions, velocity, elements_, offsets_, entries_, pads, pairs_, slots_,
-                                    incidence_, degrees_, net_.pins, g});
+                                    incidence_, degrees_, pins_, g});
         [enc setBytes:&config_ length:sizeof(config_) atIndex:13];
         [enc setBuffer:newtonState_ offset:0 atIndex:14];
         [enc setBytes:&phase length:4 atIndex:15];
@@ -108,7 +108,7 @@ void ClothSolver::newton(Command cmd, simd_float2 tolerance) {
         const unsigned iterations = assembled ? cachedIterations[outer] : 10;
         if (krylovWidth >= 512) {
             bind("cloth_krylov_group", {candidate,positions,rowNodes_,rowStarts_,pairResult_,pairs_,slots_,incidence_,
-                    degrees_,net_.pins,krylov_,rowMatrix_,newtonState_,lastTangentPosition_,gradient_});
+                    degrees_,pins_,krylov_,rowMatrix_,newtonState_,lastTangentPosition_,gradient_});
             [enc setBytes:&config_ length:sizeof(config_) atIndex:15];
             [enc setBuffer:diagonal_ offset:0 atIndex:16];
             [enc setBytes:&iterations length:4 atIndex:17];
@@ -117,7 +117,7 @@ void ClothSolver::newton(Command cmd, simd_float2 tolerance) {
         } else for (unsigned j = 0; j < iterations; ++j) {
             if (assembled) {
                 bind("cloth_tangent_apply", {candidate, positions, rowNodes_, rowStarts_, pairResult_, pairs_, slots_,
-                        incidence_, degrees_, net_.pins, krylov_, rowMatrix_, newtonState_, newtonGradient_, gradient_});
+                        incidence_, degrees_, pins_, krylov_, rowMatrix_, newtonState_, newtonGradient_, gradient_});
                 [enc setBytes:&config_ length:sizeof(config_) atIndex:15];
                 area(true);
             } else {
@@ -142,7 +142,7 @@ void ClothSolver::newton(Command cmd, simd_float2 tolerance) {
                 area(false, true);
             }
             field(newtonTrial_, newtonGradient_, 2);
-            bind("cloth_newton_line", {newtonTrial_, newtonGradient_, candidate, newtonState_, net_.pins});
+            bind("cloth_newton_line", {newtonTrial_, newtonGradient_, candidate, newtonState_, pins_});
             [enc setBytes:&n_ length:4 atIndex:5];
             [enc setBuffer:newtonArgs_ offset:0 atIndex:6];
             [enc setBuffer:gradient_ offset:0 atIndex:7];

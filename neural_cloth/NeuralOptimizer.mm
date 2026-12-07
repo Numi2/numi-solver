@@ -4,9 +4,7 @@
 #include <cstring>
 
 namespace nc {
-Optimizer::Optimizer(Device &gpu, const Graph &g, const std::string &path, bool mixed)
-    : gpu_(gpu), n_((uint32_t)g.pins.size()) {
-    g.validate();
+static std::vector<float> readCheckpoint(const std::string &path) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     constexpr size_t bytes = 8 + 113574 * sizeof(float);
     if (f.tellg() != std::streamoff(bytes))
@@ -24,6 +22,15 @@ Optimizer::Optimizer(Device &gpu, const Graph &g, const std::string &path, bool 
         throw std::runtime_error("Unrecognized NeDO checkpoint");
     if (std::memcmp(raw.data(), "NUMINED1", 8))
         throw std::runtime_error("Invalid NeDO weight header");
+    return raw;
+}
+void Optimizer::validateCheckpoint(const std::string &path) {
+    readCheckpoint(path);
+}
+Optimizer::Optimizer(Device &gpu, const Graph &g, const std::string &path, bool mixed)
+    : gpu_(gpu), n_((uint32_t)g.pins.size()) {
+    g.validate();
+    auto raw = readCheckpoint(path);
     size_t cursor = 8 / sizeof(float);
     auto read = [&](unsigned count) {
         if (count > raw.size() - cursor)

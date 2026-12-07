@@ -11,12 +11,21 @@ template <class T> Buffer upload(Device &gpu, const std::vector<T> &values) {
     return gpu.allocate(sizeof(T) * values.size(), values.data());
 }
 ClothSolver::ClothSolver(Device &gpu, const Mesh &mesh, const std::string &weights, unsigned iterations, float dt,
-                         unsigned pairsPerQuery)
-    : gpu_(gpu), net_(gpu, mesh.graph, weights), n_((unsigned)mesh.rest.size()),
+                         unsigned pairsPerQuery, ProposalMode mode)
+    : gpu_(gpu), n_((unsigned)mesh.rest.size()),
       rows_(n_ + (unsigned)mesh.edges.size()) {
     if (!pairsPerQuery || pairsPerQuery > 256 || !std::isfinite(dt) || dt <= 0 || dt > .02f || !iterations ||
         iterations > 128)
         throw std::runtime_error("Invalid cloth integration settings");
+    if (mode == ProposalMode::fixedTangent) {
+        useFixedTangentMode();
+        mesh.graph.validate();
+        Optimizer::validateCheckpoint(weights);
+        pins_ = upload(gpu, mesh.graph.pins);
+    } else {
+        net_.emplace(gpu, mesh.graph, weights);
+        pins_ = net_->pins;
+    }
     config_ = {{n_, mesh.triangles, (unsigned)mesh.edges.size(), (unsigned)mesh.elements.size()},
                {pairsPerQuery, 384, iterations, 0},
                {dt, .0015f, 180, .5f},
@@ -59,10 +68,7 @@ ClothSolver::ClothSolver(Device &gpu, const Mesh &mesh, const std::string &weigh
     degrees_ = gpu.allocate(n_ * 4);
     total_ = gpu.allocate(16);
     pairResult_ = gpu.allocate(size_t(capacity_) * sizeof(nccloth::PairResult));
-    lbS_ = gpu.allocate(n_ * 5 * 16);
-    lbY_ = gpu.allocate(n_ * 5 * 16);
     lbCount_ = gpu.allocate(4);
-    lbPrev_ = gpu.allocate(n_ * 16);
     newtonArgs_ = gpu.allocate(8 * 3 * sizeof(uint32_t));
     newtonState_ = gpu.allocate(64);
     newtonTrial_ = gpu.allocate(n_ * 16);
@@ -78,15 +84,21 @@ ClothSolver::ClothSolver(Device &gpu, const Mesh &mesh, const std::string &weigh
     iter_ = gpu.allocate(64);
     gradient_ = gpu.allocate(n_ * 16);
     trialGradient_ = gpu.allocate(n_ * 16);
-    jacobi_ = gpu.allocate(n_ * 16);
     choice_ = gpu.allocate(n_ * 16);
     delta_ = gpu.allocate(n_ * 16);
     fraction_ = gpu.allocate(4);
-    before_ = gpu.allocate(n_ * 16);
-    oldScale_ = gpu.allocate(16);
-    hist_ = net_.newHistory();
-    nextHist_ = net_.newHistory();
+    if (net_) {
+        lbS_ = gpu.allocate(n_ * 5 * 16);
+        lbY_ = gpu.allocate(n_ * 5 * 16);
+        lbPrev_ = gpu.allocate(n_ * 16);
+        jacobi_ = gpu.allocate(n_ * 16);
+        before_ = gpu.allocate(n_ * 16);
+        oldScale_ = gpu.allocate(16);
+        hist_ = net_->newHistory();
+        nextHist_ = net_->newHistory();
+    }
     for (Buffer b : acceptedState()) {
+        if (!b) continue;
         checkpoint_.push_back(gpu_.allocate(b.length));
         initial_.push_back(gpu_.allocate(b.length, b.contents));
     }
@@ -173,12 +185,12 @@ void ClothSolver::force(Command cmd, Buffer x, Buffer dst) {
     indirect(cmd, "cloth_pair_force", {x, positions, pairs_, slots_, total_, pairResult_, status_});
     gpu_.encode(cmd, "cloth_gradient", n_,
                 {x, positions, velocity, parts_, offsets_, entries_, degrees_, incidence_, pairResult_, dst,
-                 net_.pins, padParts_},
+                 pins_, padParts_},
                 &config_, sizeof(config_), n_ <= 256 ? 32 : 128);
-    gpu_.encode(cmd, "cloth_stats", 32, {dst, iter_, net_.pins}, &n_, 4, 32);
+    gpu_.encode(cmd, "cloth_stats", 32, {dst, iter_, pins_}, &n_, 4, 32);
 }
 void ClothSolver::encodePredictor(Command cmd) {
-    gpu_.encode(cmd, "cloth_inertial_direction", n_, {positions,velocity,candidate,delta_,net_.pins,status_,fraction_},
+    gpu_.encode(cmd, "cloth_inertial_direction", n_, {positions,velocity,candidate,delta_,pins_,status_,fraction_},
                 &config_,sizeof(config_));
     indirect(cmd, "cloth_pair_limit", {candidate, delta_, pairs_, slots_, total_, fraction_});
     gpu_.encode(cmd, "cloth_apply", n_, {candidate, delta_, fraction_});
@@ -251,14 +263,14 @@ void ClothSolver::prepare(Command cmd, bool numerical, float absRms, float relRm
         // with the local numerical model without encoding discarded network evaluations.
         const bool useNumerical = numerical || j >= learnedIterations;
         if (!useNumerical)
-            net_.propose(cmd, gradient_, nextHist_);
+            net_->propose(cmd, gradient_, nextHist_);
         simd_uint2 spec = {n_, j};
         gpu_.encode(cmd, "cloth_lbfgs", 32, {gradient_, lbPrev_, delta_, diagonal_, jacobi_, lbS_, lbY_, lbCount_},
                     &spec, sizeof(spec), 32);
         copy(cmd, {{gradient_, lbPrev_}});
         uint32_t baseline = useNumerical;
-        gpu_.encode(cmd, "cloth_choice", n_, {net_.proposal, jacobi_, choice_, iter_}, &baseline, 4);
-        gpu_.encode(cmd, "cloth_bound", n_, {candidate, positions, choice_, delta_, net_.pins, status_}, &config_,
+        gpu_.encode(cmd, "cloth_choice", n_, {net_->proposal, jacobi_, choice_, iter_}, &baseline, 4);
+        gpu_.encode(cmd, "cloth_bound", n_, {candidate, positions, choice_, delta_, pins_, status_}, &config_,
                     sizeof(config_));
         gpu_.encode(cmd, "cloth_one", 1, {fraction_});
         indirect(cmd, "cloth_pair_limit", {candidate, delta_, pairs_, slots_, total_, fraction_});
@@ -267,7 +279,7 @@ void ClothSolver::prepare(Command cmd, bool numerical, float absRms, float relRm
         gpu_.encode(cmd, "cloth_decide", 1, {iter_});
         gpu_.encode(cmd, "cloth_restore_iter", n_,
                     {candidate, before_, delta_, nextHist_.logScale, oldScale_, iter_});
-        net_.accept(cmd, gradient_, delta_, nextHist_);
+        net_->accept(cmd, gradient_, delta_, nextHist_);
         gpu_.encode(cmd, "cloth_keep_gradient", n_, {trialGradient_, gradient_, iter_});
     }
     if (!newtonFirst) force(cmd, candidate, trialGradient_);
@@ -328,7 +340,7 @@ bool ClothSolver::prepareRepairCommands(unsigned sweeps) {
             [command setComputePipelineState:part?apply:solve];
             unsigned j=0;
             for (Buffer b : {candidate, positions, velocity, elements_, offsets_, entries_, pads, pairs_, slots_,
-                             incidence_, degrees_, colorNodes_, net_.pins, choice_, colorNodes_})
+                             incidence_, degrees_, colorNodes_, pins_, choice_, colorNodes_})
                 [command setKernelBuffer:b offset:0 atIndex:j++];
             [command setKernelBuffer:repairConstants_ offset:0 atIndex:15];
             [command setKernelBuffer:repairConstants_ offset:offset atIndex:16];
@@ -362,7 +374,7 @@ void ClothSolver::repair(Command cmd, unsigned sweeps, simd_float2 tolerance) {
     enc.label = @"Colored cloth vertex block descent";
     unsigned j = 0;
     for (Buffer b : {candidate, positions, velocity, elements_, offsets_, entries_, pads, pairs_, slots_,
-                     incidence_, degrees_, colorNodes_, net_.pins, choice_, colorNodes_})
+                     incidence_, degrees_, colorNodes_, pins_, choice_, colorNodes_})
         [enc setBuffer:b offset:0 atIndex:j++];
     [enc setBytes:&config_ length:sizeof(config_) atIndex:15];
     [enc setBuffer:repairDispatch_ offset:0 atIndex:17];
@@ -379,7 +391,7 @@ void ClothSolver::repair(Command cmd, unsigned sweeps, simd_float2 tolerance) {
         for (Buffer b : {candidate,choice_,motionEpoch_,stableEpoch_})
             [enc useResource:b usage:MTLResourceUsageRead|MTLResourceUsageWrite];
         for (Buffer b : {positions,velocity,elements_,offsets_,entries_,pads,pairs_,slots_,incidence_,degrees_,
-                         colorNodes_,net_.pins,padMask_,repairConstants_}) [enc useResource:b usage:MTLResourceUsageRead];
+                         colorNodes_,pins_,padMask_,repairConstants_}) [enc useResource:b usage:MTLResourceUsageRead];
     }
     for (unsigned s = 0; s < sweeps; ++s) {
         if (indirectBlocks) {

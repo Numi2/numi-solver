@@ -1,5 +1,6 @@
 #pragma once
 #include "ClothMesh.hpp"
+#include <optional>
 
 namespace nc {
 struct Receipt {
@@ -9,10 +10,12 @@ struct Receipt {
     uint32_t worstNode;
     float pad;
 };
+enum class ProposalMode { configurable, fixedTangent };
 class ClothSolver {
     bool keepProposalHistory_ = true;
     Device &gpu_;
-    Optimizer net_;
+    std::optional<Optimizer> net_;
+    Buffer pins_;
     nccloth::Config config_;
     unsigned n_, rows_, capacity_;
     Buffer elements_, edges_, parts_, offsets_, entries_, diagonal_, pairs_, counts_, slots_, incidence_, degrees_;
@@ -39,7 +42,7 @@ class ClothSolver {
     Buffer padMask_, padParts_, padWrenches_;
     std::vector<Buffer> checkpoint_, initial_;
     std::array<Buffer, 6> acceptedState() const;
-    History hist_, nextHist_;
+    History hist_{}, nextHist_{};
     void buildPairs(Command cmd);
     std::vector<simd_float4> flightElastic_;
     bool flightChecked_ = false;
@@ -54,7 +57,7 @@ class ClothSolver {
     void restoreTickOnFailure(Command cmd);
     void validatePads(Command cmd, Buffer actualPads);
     ClothSolver(Device &gpu, const Mesh &m, const std::string &weights, unsigned iterations, float dt,
-                unsigned pairsPerQuery = 96);
+                unsigned pairsPerQuery = 96, ProposalMode mode = ProposalMode::configurable);
     // Candidate and its history are private until the world's acceptance decision.
     // Build the collision graph for the current positions without stepping. Its status
     // must be consumed by the next prepare on the same geometry after this command completes.

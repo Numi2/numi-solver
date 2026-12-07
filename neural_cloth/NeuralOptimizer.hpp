@@ -152,6 +152,7 @@ class Optimizer {
   public:
     Buffer rows, neighbors, pins, proposal;
     Optimizer(Device &gpu, const Graph &graph, const std::string &weightFile, bool mixed = false);
+    static void validateCheckpoint(const std::string &path);
     History newHistory() const;
     void propose(Command cmd, Buffer gradient, History &history);
     void accept(Command cmd, Buffer gradient, Buffer applied, History &history);
