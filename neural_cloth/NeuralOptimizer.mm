@@ -7,28 +7,32 @@ namespace nc {
 Optimizer::Optimizer(Device &gpu, const Graph &g, const std::string &path, bool mixed)
     : gpu_(gpu), n_((uint32_t)g.pins.size()) {
     g.validate();
-    std::ifstream f(path, std::ios::binary);
-    std::vector<unsigned char> raw((std::istreambuf_iterator<char>(f)), {});
-    if (raw.size() != 8 + 113574 * 4)
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    constexpr size_t bytes = 8 + 113574 * sizeof(float);
+    if (f.tellg() != std::streamoff(bytes))
+        throw std::runtime_error("Wrong NeDO model byte count");
+    std::vector<float> raw(bytes / sizeof(float));
+    f.seekg(0);
+    if (!f.read(reinterpret_cast<char *>(raw.data()), bytes))
         throw std::runtime_error("Wrong NeDO model byte count");
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256(raw.data(), (CC_LONG)raw.size(), digest);
+    CC_SHA256(raw.data(), (CC_LONG)bytes, digest);
     const unsigned char expected[] = {0x80, 0xf4, 0x93, 0x05, 0xb1, 0x5d, 0xa9, 0x96, 0xd8, 0x77, 0xe9,
                                       0x10, 0x44, 0xf1, 0xc0, 0x1e, 0x92, 0xff, 0xbd, 0x6b, 0x28, 0xee,
                                       0x97, 0xb0, 0xfa, 0x3d, 0x75, 0x7a, 0x4d, 0x63, 0xe5, 0x82};
     if (std::memcmp(digest, expected, sizeof(expected)))
         throw std::runtime_error("Unrecognized NeDO checkpoint");
-    f.clear();
-    f.seekg(0);
-    char tag[8];
-    if (!f.read(tag, 8) || std::memcmp(tag, "NUMINED1", 8))
+    if (std::memcmp(raw.data(), "NUMINED1", 8))
         throw std::runtime_error("Invalid NeDO weight header");
+    size_t cursor = 8 / sizeof(float);
     auto read = [&](unsigned count) {
-        std::vector<float> values(count);
-        if (!f.read((char *)values.data(), count * sizeof(float)) ||
-            !std::all_of(values.begin(), values.end(), [](float v) { return std::isfinite(v); }))
-            throw std::runtime_error("Invalid or incomplete NeDO weights");
-        return gpu.allocate(count * 4, values.data());
+        if (count > raw.size() - cursor)
+            throw std::runtime_error("Incomplete NeDO weights");
+        const float *values = raw.data() + cursor;
+        if (!std::all_of(values, values + count, [](float v) { return std::isfinite(v); }))
+            throw std::runtime_error("Invalid NeDO weights");
+        cursor += count;
+        return gpu.allocate(count * sizeof(float), values);
     };
     for (auto shape : std::initializer_list<std::array<unsigned, 2>>{{9, 96},
                                                                      {96, 96},
@@ -52,7 +56,7 @@ Optimizer::Optimizer(Device &gpu, const Graph &g, const std::string &path, bool 
             layer.halfWeights = gpu.allocate(half.size() * 2, half.data());
         }
     }
-    if (f.peek() != std::ifstream::traits_type::eof())
+    if (cursor != raw.size())
         throw std::runtime_error("Unexpected trailing NeDO weights");
     rows = gpu.allocate(g.rows.size() * 4, g.rows.data());
     neighbors = gpu.allocate(std::max<size_t>(4, g.neighbors.size() * 4),

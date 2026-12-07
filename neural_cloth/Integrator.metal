@@ -92,3 +92,24 @@ kernel void cloth_repair_history(device const float4* x [[buffer(0)]],device con
                       device float4* previous [[buffer(4)]],device const uint* repaired [[buffer(5)]],uint i [[thread_position_in_grid]]){
     if(repaired[0]){applied[i]=float4(x[i].xyz-before[i].xyz,0);previous[i]=initialGradient[i];}
 }
+
+kernel void cloth_checkpoint_physical(device float4* x [[buffer(0)]],device float4* v [[buffer(1)]],
+        device Receipt* r [[buffer(2)]],device const float4* initialX [[buffer(3)]],
+        device const float4* initialV [[buffer(4)]],device const Receipt* initialR [[buffer(5)]],
+        device float4* savedX [[buffer(6)]],device float4* savedV [[buffer(7)]],device Receipt* savedR [[buffer(8)]],
+        device const uint* masks [[buffer(9)]],constant uint& index [[buffer(10)]],uint i [[thread_position_in_grid]]){
+    if(masks[index]){
+        x[i]=initialX[i];v[i]=initialV[i];
+        if(i==0)*r=*initialR;
+    }
+    savedX[i]=x[i];savedV[i]=v[i];if(i==0)*savedR=*r;
+}
+kernel void cloth_restore_physical(device float4* x [[buffer(0)]],device float4* v [[buffer(1)]],
+        device Receipt* r [[buffer(2)]],device const float4* savedX [[buffer(3)]],
+        device const float4* savedV [[buffer(4)]],device const Receipt* savedR [[buffer(5)]],
+        device const uint* status [[buffer(6)]],uint i [[thread_position_in_grid]]){
+    if(status[0]){
+        x[i]=savedX[i];v[i]=savedV[i];
+        if(i==0){r->steps=savedR->steps;r->status=status[0];}
+    }
+}

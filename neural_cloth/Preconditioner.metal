@@ -6,8 +6,20 @@ using namespace nccloth;
 // The normal stiffness of a flat unstressed membrane is zero.
 kernel void cloth_precondition(device const float4* x [[buffer(0)]],device const Element* elem [[buffer(1)]],
                                device const uint* offsets [[buffer(2)]],device const uint* entries [[buffer(3)]],
-                               device float3x3* inverseBlock [[buffer(4)]],device const float4* old [[buffer(5)]],device const PadMotion* pads [[buffer(6)]],constant Config& cfg [[buffer(7)]],
+                               device float3x3* inverseBlock [[buffer(4)]],device const float4* old [[buffer(5)]],device const PadMotion* pads [[buffer(6)]],device const PadCandidates* mask [[buffer(7)]],constant Config& cfg [[buffer(8)]],
+                               device const float4* reference [[buffer(9)]],constant uint& mode [[buffer(10)]],
                                uint i [[thread_position_in_grid]]){
+    if(mode==2){
+        bool unchanged=all(as_type<uint4>(x[i])==as_type<uint4>(reference[i]));
+        for(uint j=offsets[i];unchanged && j<offsets[i+1];++j){
+            uint element=entries[j]/4;bool triangle=element<cfg.counts.y;
+            if(triangle && mask[element].bits){unchanged=false;break;}
+            uint4 ids=elem[element].nodes;
+            for(uint k=0;k<(triangle?3u:4u);++k)
+                unchanged=unchanged && all(as_type<uint3>(x[ids[k]].xyz)==as_type<uint3>(reference[ids[k]].xyz));
+        }
+        if(unchanged)return;
+    }
     float mass=x[i].w/(cfg.material.x*cfg.material.x);
     float3x3 K=float3x3(mass);
     for(uint j=offsets[i];j<offsets[i+1];++j){
@@ -21,9 +33,10 @@ kernel void cloth_precondition(device const float4* x [[buffer(0)]],device const
         }
         uint3 ids=e.nodes.xyz;
         for(uint q=0;q<2;++q){
-            auto p=pads[q];if(!p.properties.z)continue;
+            if(mode==1 || !(mask[idx].bits & (1u<<q)))continue;
+            auto p=pads[q];
             auto now=vertexTriangle(p.end.xyz,x[ids.x].xyz,x[ids.y].xyz,x[ids.z].xyz);
-            auto prior=vertexTriangle(p.start.xyz,old[ids.x].xyz,old[ids.y].xyz,old[ids.z].xyz);
+            auto prior=mask[idx].prior[q];
             float dist=length(now.difference),was=length(prior.difference),skin=p.properties.w>0?p.properties.w:cfg.material.y;
             if(dist<p.end.w+skin&&dist>1.e-9f){
                 float3 h=now.difference/dist;float b=now.weights[corner+1];

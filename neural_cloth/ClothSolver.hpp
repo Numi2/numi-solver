@@ -10,6 +10,7 @@ struct Receipt {
     float pad;
 };
 class ClothSolver {
+    bool keepProposalHistory_ = true;
     Device &gpu_;
     Optimizer net_;
     nccloth::Config config_;
@@ -18,13 +19,19 @@ class ClothSolver {
     Buffer packetBounds_, total_, pairResult_, status_, iter_, gradient_, trialGradient_, jacobi_, choice_, delta_, fraction_,
         before_, oldScale_;
     std::vector<uint32_t> colorOffsets_;
+    Buffer motionEpoch_, stableEpoch_;
     Buffer colorNodes_, colorIndices_, repairDispatch_, repaired_;
+    Buffer initialLinearization_;
+    void encodePredictor(Command cmd);
+    void precondition(Command cmd, unsigned mode);
+    void elasticTerms(Command cmd, Buffer x, unsigned mode);
+    Buffer initialElementStatus_;
     void allocateTangent();
     Buffer rowStarts_, rowNodes_, blockStarts_, blockPieces_, rowMatrix_, tangent_, newtonArgs_, newtonState_, newtonTrial_, newtonGradient_, krylov_;
     void newton(Command cmd, simd_float2 tolerance);
     void repair(Command cmd, unsigned sweeps, simd_float2 tolerance);
     Buffer lbS_, lbY_, lbCount_, lbPrev_;
-    Buffer padParts_, padWrenches_;
+    Buffer padMask_, padParts_, padWrenches_;
     std::vector<Buffer> checkpoint_, initial_;
     std::array<Buffer, 6> acceptedState() const;
     History hist_, nextHist_;
@@ -52,6 +59,11 @@ class ClothSolver {
     void commit(Command cmd);
     // Synchronous standalone step on an idle queue. Coupled worlds use prepare/commit.
     bool advance(id<MTLCommandQueue> queue, bool numerical, float absolute, float relative);
+    // A fixed tangent run never consumes neural or L-BFGS proposal history.
+    void useFixedTangentMode() {
+        newtonFirst = assembled = true;
+        keepProposalHistory_ = false;
+    }
     unsigned repairSweeps = 12, learnedIterations = 1;
     bool newtonEnabled = true, vertexOnly = false, newtonFirst = false, assembled = false;
     void budget(unsigned iterations) {

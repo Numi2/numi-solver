@@ -31,6 +31,8 @@ ClothSolver::ClothSolver(Device &gpu, const Mesh &mesh, const std::string &weigh
     colorOffsets_.push_back(unsigned(byColor.size()));
     colorNodes_ = upload(gpu, byColor);
     colorIndices_ = upload(gpu, colorOffsets_);
+    motionEpoch_ = gpu.allocate(n_ * sizeof(uint32_t));
+    stableEpoch_ = gpu.allocate(n_ * sizeof(uint32_t));
     repairDispatch_ = gpu.allocate((mesh.colorCount * 6 + 3) * 4);
     repaired_ = gpu.allocate(4);
     capacity_ = rows_ * config_.limits.x;
@@ -61,13 +63,14 @@ ClothSolver::ClothSolver(Device &gpu, const Mesh &mesh, const std::string &weigh
     lbY_ = gpu.allocate(n_ * 5 * 16);
     lbCount_ = gpu.allocate(4);
     lbPrev_ = gpu.allocate(n_ * 16);
-    newtonArgs_ = gpu.allocate(24);
+    newtonArgs_ = gpu.allocate(8 * 3 * sizeof(uint32_t));
     newtonState_ = gpu.allocate(64);
     newtonTrial_ = gpu.allocate(n_ * 16);
     newtonGradient_ = gpu.allocate(n_ * 16);
     krylov_ = gpu.allocate(n_ * 64);
     pads = gpu.allocate(2 * sizeof(nccloth::PadMotion));
     reactions = gpu.allocate(2 * sizeof(nccloth::PadResult));
+    padMask_ = gpu.allocate(mesh.triangles * sizeof(nccloth::PadCandidates));
     padParts_ = gpu.allocate(size_t(mesh.triangles) * 6 * 16);
     padWrenches_ = gpu.allocate(size_t(mesh.triangles) * 2 * sizeof(nccloth::PadResult));
     status_ = gpu.allocate(4);
@@ -91,6 +94,11 @@ std::array<Buffer, 6> ClothSolver::acceptedState() const {
     return {positions, velocity, hist_.gradient, hist_.applied, hist_.logScale, receipt};
 }
 void ClothSolver::beginTick(Command cmd, Buffer resetMask, unsigned maskIndex) {
+    if (!keepProposalHistory_) {
+        gpu_.encode(cmd, "cloth_checkpoint_physical", n_, {positions, velocity, receipt, initial_[0], initial_[1],
+                    initial_.back(), checkpoint_[0], checkpoint_[1], checkpoint_.back(), resetMask}, &maskIndex, 4);
+        return;
+    }
     auto buffers = acceptedState();
     for (unsigned i = 0; i < buffers.size(); ++i) {
         Buffer target = buffers[i];
@@ -99,6 +107,11 @@ void ClothSolver::beginTick(Command cmd, Buffer resetMask, unsigned maskIndex) {
     }
 }
 void ClothSolver::restoreTickOnFailure(Command cmd) {
+    if (!keepProposalHistory_) {
+        gpu_.encode(cmd, "cloth_restore_physical", n_, {positions, velocity, receipt, checkpoint_[0],
+                    checkpoint_[1], checkpoint_.back(), status_});
+        return;
+    }
     unsigned index = 0;
     auto buffers = acceptedState();
     for (unsigned i = 0; i + 1 < buffers.size(); ++i) {
@@ -123,22 +136,51 @@ void ClothSolver::indirect(Command cmd, const char *name, std::initializer_list<
 void ClothSolver::buildPairs(Command cmd) {
     gpu_.encode(cmd, "cloth_packet_bounds", packetBounds_.length / 32, {positions, elements_, edges_, packetBounds_},
                 &config_, sizeof(config_));
-    gpu_.encode(cmd, "cloth_pairs", rows_, {positions, elements_, edges_, pairs_, counts_, status_, packetBounds_}, &config_,
+    gpu_.encode(cmd, "cloth_pairs", size_t(rows_) * 32, {positions, elements_, edges_, pairs_, counts_, status_, packetBounds_}, &config_,
                 sizeof(config_));
     gpu_.encode(cmd, "cloth_incidence", 1, {pairs_, counts_, slots_, incidence_, degrees_, total_, status_},
                 &config_, sizeof(config_));
 }
+void ClothSolver::precondition(Command cmd, unsigned mode) {
+    auto enc = [cmd computeCommandEncoder];
+    [enc setComputePipelineState:gpu_.pipeline("cloth_precondition")];
+    unsigned index=0;
+    for (Buffer b : {candidate, elements_, offsets_, entries_, diagonal_, positions, pads, padMask_})
+        [enc setBuffer:b offset:0 atIndex:index++];
+    [enc setBytes:&config_ length:sizeof(config_) atIndex:8];
+    [enc setBuffer:(initialLinearization_ ?: positions) offset:0 atIndex:9];
+    [enc setBytes:&mode length:sizeof(mode) atIndex:10];
+    [enc dispatchThreads:MTLSizeMake(n_,1,1) threadsPerThreadgroup:MTLSizeMake(n_<=256?32:128,1,1)];
+    [enc endEncoding];
+}
+void ClothSolver::elasticTerms(Command cmd, Buffer x, unsigned mode) {
+    auto enc = [cmd computeCommandEncoder];
+    [enc setComputePipelineState:gpu_.pipeline("cloth_elements")];
+    unsigned index=0;
+    Buffer error=mode==1?initialElementStatus_:status_;
+    for (Buffer b : {x,elements_,parts_,error,positions,pads,padParts_,padWrenches_,padMask_})
+        [enc setBuffer:b offset:0 atIndex:index++];
+    [enc setBytes:&config_ length:sizeof(config_) atIndex:9];
+    [enc setBuffer:(initialLinearization_ ?: positions) offset:0 atIndex:10];
+    [enc setBytes:&mode length:sizeof(mode) atIndex:11];
+    [enc setBuffer:(initialElementStatus_ ?: status_) offset:0 atIndex:12];
+    [enc dispatchThreads:MTLSizeMake(config_.counts.w,1,1) threadsPerThreadgroup:MTLSizeMake(n_<=256?32:128,1,1)];
+    [enc endEncoding];
+}
 void ClothSolver::force(Command cmd, Buffer x, Buffer dst) {
-    gpu_.encode(cmd, "cloth_elements", config_.counts.w, {x, elements_, parts_, status_}, &config_,
-                sizeof(config_));
-    gpu_.encode(cmd, "cloth_pad_terms", config_.counts.y, {x, positions, elements_, pads, padParts_, padWrenches_},
-                &config_, sizeof(config_));
+    elasticTerms(cmd,x,initialLinearization_ ? 2u : 0u);
     indirect(cmd, "cloth_pair_force", {x, positions, pairs_, slots_, total_, pairResult_, status_});
     gpu_.encode(cmd, "cloth_gradient", n_,
                 {x, positions, velocity, parts_, offsets_, entries_, degrees_, incidence_, pairResult_, dst,
                  net_.pins, padParts_},
-                &config_, sizeof(config_));
+                &config_, sizeof(config_), n_ <= 256 ? 32 : 128);
     gpu_.encode(cmd, "cloth_stats", 32, {dst, iter_, net_.pins}, &n_, 4, 32);
+}
+void ClothSolver::encodePredictor(Command cmd) {
+    gpu_.encode(cmd, "cloth_inertial_direction", n_, {positions,velocity,candidate,delta_,net_.pins,status_,fraction_},
+                &config_,sizeof(config_));
+    indirect(cmd, "cloth_pair_limit", {candidate, delta_, pairs_, slots_, total_, fraction_});
+    gpu_.encode(cmd, "cloth_apply", n_, {candidate, delta_, fraction_});
 }
 Buffer ClothSolver::prepareContacts(Command cmd) {
     if (assembled) allocateTangent();
@@ -148,6 +190,30 @@ Buffer ClothSolver::prepareContacts(Command cmd) {
     [clear endEncoding];
     buildPairs(cmd);
     copy(cmd, {{status_, receipt}});
+    if (assembled && newtonFirst) {
+        // Only the elastic tangent at the inertial predictor is prepared.
+        // Live pad forces, nonlinear iterations and all accepted state await the control.
+        initialLinearization_ = gpu_.allocate(positions.length);
+        encodePredictor(cmd);
+        copy(cmd, {{candidate, initialLinearization_}});
+        uint32_t clean=0;
+        initialElementStatus_ = gpu_.allocate(sizeof(clean), &clean);
+        elasticTerms(cmd,candidate,1);
+        precondition(cmd,1);
+        auto enc = [cmd computeCommandEncoder];
+        auto pipeline = gpu_.pipeline("cloth_tangent_build");
+        [enc setComputePipelineState:pipeline];
+        unsigned index = 0;
+        for (Buffer b : {candidate, positions, elements_, pads, tangent_, newtonState_})
+            [enc setBuffer:b offset:0 atIndex:index++];
+        [enc setBytes:&config_ length:sizeof(config_) atIndex:6];
+        [enc setBuffer:padMask_ offset:0 atIndex:7];
+        [enc setBuffer:initialLinearization_ offset:0 atIndex:8];
+        unsigned elasticOnly = 1;
+        [enc setBytes:&elasticOnly length:4 atIndex:9];
+        [enc dispatchThreads:MTLSizeMake(config_.counts.w*12,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+        [enc endEncoding];
+    }
     return receipt;
 }
 void ClothSolver::prepare(Command cmd, bool numerical, float absRms, float relRms, Buffer preparedContactStatus) {
@@ -157,30 +223,25 @@ void ClothSolver::prepare(Command cmd, bool numerical, float absRms, float relRm
     for (Buffer b : {status_, iter_})
         [clear fillBuffer:b range:NSMakeRange(0, b.length) value:0];
     [clear endEncoding];
-    copy(cmd, {{positions, candidate},
-               {hist_.gradient, nextHist_.gradient},
+    if (!keepProposalHistory_ && (!newtonFirst || !assembled || vertexOnly))
+        throw std::runtime_error("Fixed tangent solver cannot switch proposal history during a run");
+    if (keepProposalHistory_) copy(cmd, {{hist_.gradient, nextHist_.gradient},
                {hist_.applied, nextHist_.applied},
                {hist_.logScale, nextHist_.logScale}});
+    if (!preparedContactStatus) initialLinearization_ = nil;
     if (preparedContactStatus) copy(cmd, {{preparedContactStatus, status_}});
     else buildPairs(cmd);
-    gpu_.encode(cmd, "cloth_predict", n_, {velocity, choice_}, &config_, sizeof(config_));
-    gpu_.encode(cmd, "cloth_bound", n_, {candidate, positions, choice_, delta_, net_.pins, status_}, &config_,
-                sizeof(config_));
-    gpu_.encode(cmd, "cloth_one", 1, {fraction_});
-    indirect(cmd, "cloth_pair_limit", {candidate, delta_, pairs_, slots_, total_, fraction_});
-    gpu_.encode(cmd, "cloth_apply", n_, {candidate, delta_, fraction_});
+    gpu_.encode(cmd, "cloth_pad_mask", config_.counts.y, {positions, elements_, pads, padMask_}, &config_, sizeof(config_));
+    encodePredictor(cmd);
     force(cmd, candidate, newtonFirst ? trialGradient_ : gradient_);
     simd_float2 threshold = {absRms, relRms};
     if (newtonFirst)
-        gpu_.encode(cmd, "cloth_precondition", n_,
-                    {candidate, elements_, offsets_, entries_, diagonal_, positions, pads}, &config_, sizeof(config_));
+        precondition(cmd, initialLinearization_ ? 2u : 0u);
     if (vertexOnly || newtonFirst)
         gpu_.encode(cmd, "cloth_save", 1, {iter_, lbCount_}, &threshold, sizeof(threshold));
     for (unsigned j = 0; !vertexOnly && !newtonFirst && j < config_.limits.z; ++j) {
         if (j % 6 == 0)
-            gpu_.encode(cmd, "cloth_precondition", n_,
-                        {candidate, elements_, offsets_, entries_, diagonal_, positions, pads}, &config_,
-                        sizeof(config_));
+            precondition(cmd, 0);
         gpu_.encode(cmd, "cloth_save", 1, {iter_, lbCount_}, &threshold, sizeof(threshold));
         copy(cmd, {{candidate, before_}, {nextHist_.logScale, oldScale_}});
         // Use the configured number of learned proposals, then polish the residual
@@ -210,7 +271,7 @@ void ClothSolver::prepare(Command cmd, bool numerical, float absRms, float relRm
     simd_float4 check = {float(n_), absRms, relRms, 0};
     gpu_.encode(cmd, "cloth_accept_step", 32, {candidate, positions, iter_, status_, receipt, trialGradient_},
                 &check, sizeof(check), 32);
-    copy(cmd, {{candidate, before_}});
+    if (keepProposalHistory_) copy(cmd, {{candidate, before_}});
     if (newtonEnabled && !vertexOnly)
         newton(cmd, threshold);
     else {
@@ -218,8 +279,10 @@ void ClothSolver::prepare(Command cmd, bool numerical, float absRms, float relRm
         [b fillBuffer:repaired_ range:NSMakeRange(0, 4) value:0];
         [b endEncoding];
     }
+    initialLinearization_ = nil;
+    initialElementStatus_ = nil;
     repair(cmd, repairSweeps, threshold);
-    gpu_.encode(cmd, "cloth_repair_history", n_,
+    if (keepProposalHistory_) gpu_.encode(cmd, "cloth_repair_history", n_,
                 {candidate, before_, trialGradient_, nextHist_.applied, nextHist_.gradient, repaired_});
     force(cmd, candidate, trialGradient_);
     gpu_.encode(cmd, "cloth_sum_reactions", 64, {padWrenches_, reactions}, &config_, sizeof(config_), 32);
@@ -232,8 +295,16 @@ void ClothSolver::prepare(Command cmd, bool numerical, float absRms, float relRm
 #include "NewtonEncoder.inc"
 void ClothSolver::repair(Command cmd, unsigned sweeps, simd_float2 tolerance) {
     unsigned colors = unsigned(colorOffsets_.size() - 1);
-    gpu_.encode(cmd, "cloth_repair_setup", 1, {status_, repaired_, repairDispatch_, colorIndices_}, &colors, 4);
-    auto solve = gpu_.pipeline("cloth_vertex_descent"), apply = gpu_.pipeline("cloth_color_apply");
+    auto parallel = gpu_.pipeline("cloth_vertex_descent_parallel");
+    const bool wideEnough = parallel.maxTotalThreadsPerThreadgroup >= 224;
+    simd_uint2 settings = {colors, wideEnough ? 1u : 4u};
+    gpu_.encode(cmd, "cloth_repair_setup", 1, {status_, repaired_, repairDispatch_, colorIndices_}, &settings, sizeof(settings));
+    auto clear = [cmd blitCommandEncoder];
+    for (Buffer buffer : {motionEpoch_, stableEpoch_})
+        [clear fillBuffer:buffer range:NSMakeRange(0, buffer.length) value:0];
+    [clear endEncoding];
+    auto solve = wideEnough ? parallel : gpu_.pipeline("cloth_vertex_descent");
+    auto apply = gpu_.pipeline("cloth_color_apply");
     auto enc = [cmd computeCommandEncoder];
     enc.label = @"Colored cloth vertex block descent";
     unsigned j = 0;
@@ -242,6 +313,9 @@ void ClothSolver::repair(Command cmd, unsigned sweeps, simd_float2 tolerance) {
         [enc setBuffer:b offset:0 atIndex:j++];
     [enc setBytes:&config_ length:sizeof(config_) atIndex:15];
     [enc setBuffer:repairDispatch_ offset:0 atIndex:17];
+    [enc setBuffer:motionEpoch_ offset:0 atIndex:21];
+    [enc setBuffer:stableEpoch_ offset:0 atIndex:22];
+    [enc setBuffer:padMask_ offset:0 atIndex:24];
     [enc setBuffer:receipt offset:0 atIndex:18];
     [enc setBytes:&tolerance length:sizeof(tolerance) atIndex:19];
     simd_uint2 dim = {colors, n_};
@@ -251,10 +325,12 @@ void ClothSolver::repair(Command cmd, unsigned sweeps, simd_float2 tolerance) {
         for (unsigned c = 0; c < colors; ++c) {
             simd_uint2 interval = {colorOffsets_[c], colorOffsets_[c + 1] - colorOffsets_[c]};
             [enc setBytes:&interval length:8 atIndex:16];
+            unsigned epoch = 1+s*colors+c;
+            [enc setBytes:&epoch length:4 atIndex:23];
             [enc setComputePipelineState:solve];
             [enc dispatchThreadgroupsWithIndirectBuffer:repairDispatch_
                                    indirectBufferOffset:c * 24
-                                  threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                                  threadsPerThreadgroup:MTLSizeMake(wideEnough ? 224 : 128, 1, 1)];
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             [enc setComputePipelineState:apply];
             [enc dispatchThreadgroupsWithIndirectBuffer:repairDispatch_
@@ -279,12 +355,12 @@ void ClothSolver::repair(Command cmd, unsigned sweeps, simd_float2 tolerance) {
 }
 void ClothSolver::validatePads(Command cmd, Buffer actualPads) {
     gpu_.encode(cmd, "cloth_pad_sweep", config_.counts.y, {positions, candidate, elements_, actualPads, status_},
-                &config_, sizeof(config_));
+                &config_, sizeof(config_), n_ <= 256 ? 32 : 128);
 }
 void ClothSolver::commit(Command cmd) {
     gpu_.encode(cmd, "cloth_commit_step", n_, {candidate, positions, velocity, status_, receipt}, &config_,
                 sizeof(config_));
-    gpu_.encode(cmd, "cloth_commit_history", n_,
+    if (keepProposalHistory_) gpu_.encode(cmd, "cloth_commit_history", n_,
                 {nextHist_.gradient, nextHist_.applied, nextHist_.logScale, hist_.gradient, hist_.applied,
                  hist_.logScale, status_});
 }

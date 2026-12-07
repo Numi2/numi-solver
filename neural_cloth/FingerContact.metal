@@ -2,21 +2,28 @@
 using namespace metal;
 using namespace nccloth;
 
-kernel void cloth_pad_terms(device const float4* x [[buffer(0)]],device const float4* old [[buffer(1)]],
-                     device const Element* elements [[buffer(2)]],device const PadMotion* pads [[buffer(3)]],
-                     device float4* parts [[buffer(4)]],device PadResult* wrench [[buffer(5)]],
-                     constant Config& cfg [[buffer(6)]],uint face [[thread_position_in_grid]]){
-    uint3 v=elements[face].nodes.xyz;
+// Every solver trial stays inside the per-node motion cap. Include the largest
+// finite-difference probe and coordinate roundoff at the edge of that ball.
+kernel void cloth_pad_mask(device const float4 *old [[buffer(0)]],device const Element *elements [[buffer(1)]],
+                           device const PadMotion *pads [[buffer(2)]],device PadCandidates *mask [[buffer(3)]],
+                           constant Config &c [[buffer(4)]],uint face [[thread_position_in_grid]]){
+    uint3 ids=elements[face].nodes.xyz;
+    float3 a=old[ids.x].xyz,b=old[ids.y].xyz,d=old[ids.z].xyz;
+    float3 lo=min(a,min(b,d)),hi=max(a,max(b,d));
+    uint bits=0;
     for(uint j=0;j<2;++j){
-        uint k=6*face+3*j;parts[k]=parts[k+1]=parts[k+2]=float4(0);wrench[face*2+j]={};
-        PadMotion p=pads[j];if(!p.properties.z)continue;
-        float3 cur[3],was[3];
-        for(uint a=0;a<3;++a){cur[a]=x[v[a]].xyz;was[a]=old[v[a]].xyz;}
-        PadTerm t=padTerm(p,cur,was,cfg);
-        for(uint a=0;a<3;++a)parts[k+a]=float4(-t.nowWeights[a+1]*t.normalForce-t.oldWeights[a+1]*t.frictionForce,a==0?t.energy:0);
-        wrench[face*2+j]={float4(t.normalForce+t.frictionForce,0),float4(cross(t.normalPoint-p.bodyOrigin.xyz,t.normalForce)
-                          +cross(t.frictionPoint-p.bodyOrigin.xyz,t.frictionForce),0)};
+        PadMotion p=pads[j];
+        if(!p.properties.z)continue;
+        float3 low=min(p.start.xyz,p.end.xyz),high=max(p.start.xyz,p.end.xyz);
+        float3 magnitude=max(max(abs(lo),abs(hi)),max(abs(low),abs(high)));
+        float skin=p.properties.w>0?p.properties.w:c.material.y;
+        float3 span=c.world.z+max(p.start.w,p.end.w)+skin+0.0001f+8.f*FLT_EPSILON*max(1.f,magnitude);
+        if(all(low<=hi+span)&&all(high>=lo-span)){
+            bits|=1u<<j;
+            mask[face].prior[j]=vertexTriangle(p.start.xyz,a,b,d);
+        }
     }
+    mask[face].bits=bits;
 }
 kernel void cloth_sum_reactions(device const PadResult* wrench [[buffer(0)]],device PadResult* sums [[buffer(1)]],
                         constant Config& cfg [[buffer(2)]],uint lane [[thread_index_in_simdgroup]],
@@ -37,6 +44,13 @@ kernel void cloth_pad_sweep(device const float4* old [[buffer(0)]],device const 
         float3 a[3],d[3];float speed=0;
         for(uint k=0;k<3;++k){a[k]=old[v[k]].xyz-p.start.xyz;
             d[k]=x[v[k]].xyz-old[v[k]].xyz-(p.end.xyz-p.start.xyz);speed=max(speed,length(d[k]));}
+        // The entire linear sweep is inside the convex hull of its six endpoint
+        // vertices in the moving pad frame. A separated axis certifies the interval.
+        float3 lo=min(min(a[0],a[0]+d[0]),min(min(a[1],a[1]+d[1]),min(a[2],a[2]+d[2])));
+        float3 hi=max(max(a[0],a[0]+d[0]),max(max(a[1],a[1]+d[1]),max(a[2],a[2]+d[2])));
+        float3 scale=max(max(abs(lo),abs(hi)),max(abs(p.start.xyz),abs(p.end.xyz)));
+        float3 bound=max(p.start.w,p.end.w)+2.e-7f+16.f*FLT_EPSILON*max(1.f,scale);
+        if(any(lo>bound) || any(hi< -bound))continue;
         float t=0;bool valid=false;
         for(uint k=0;k<64;++k){
             auto s=vertexTriangle(float3(0),a[0]+t*d[0],a[1]+t*d[1],a[2]+t*d[2]);

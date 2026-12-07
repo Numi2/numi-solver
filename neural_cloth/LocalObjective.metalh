@@ -6,9 +6,9 @@ struct LocalObjective{
     device const float4* x;device const float4* old;device const float4* vel;
     device const Element* elements;device const uint* offsets;device const uint* entries;
     device const PadMotion* pads;device const Pair* pairs;device const uint* slots;
-    device const uint* incidence;device const uint* degrees;
+    device const uint* incidence;device const uint* degrees;device const PadCandidates* padMask;
 };
-inline float4 localVariation(thread const LocalObjective& obj,uint i,float3 trial,constant Config& c,uint lane,bool shared=false){
+template<bool cached=false> inline float4 localVariation(thread const LocalObjective& obj,uint i,float3 trial,constant Config& c,uint lane,bool shared=false,device const float4* elastic=nullptr,device const float4* padTerms=nullptr){
     float3 d=trial-obj.old[i].xyz-c.material.x*obj.vel[i].xyz;
     float m=obj.old[i].w,k=m/(c.material.x*c.material.x);
     float3 grad=k*d-float3(0,0,m*c.world.y);
@@ -18,13 +18,27 @@ inline float4 localVariation(thread const LocalObjective& obj,uint i,float3 tria
     grad+=floor.grad;E+=floor.energy;
     if(lane){grad=0;E=0;}
     for(uint j=obj.offsets[i]+lane;j<obj.offsets[i+1];j+=32){
-        uint entry=obj.entries[j],idx=entry/4,corner=entry%4;auto e=obj.elements[idx];float3 x[4],old[4];
+        uint entry=obj.entries[j],idx=entry/4,corner=entry%4;
+        if constexpr(cached){
+            uint count=idx<c.counts.y?3:4;
+            float4 part=elastic[entry];
+            grad+=part.xyz;
+            E+=part.w*(1.f/float(count));
+            if(count==3 && obj.padMask[idx].bits)for(uint pad=0;pad<2;++pad){
+                if(!(obj.padMask[idx].bits & (1u<<pad)))continue;
+                auto t=padTerms[6*idx+3*pad+corner];
+                grad-=t.xyz;E+=t.w*(1.f/3.f);
+            }
+        } else {
+            auto e=obj.elements[idx];float3 x[4],old[4];
         uint count=idx<c.counts.y?3:4;for(uint k=0;k<count;++k){uint v=e.nodes[k];x[k]=k==corner?trial:obj.x[v].xyz;old[k]=obj.old[v].xyz;}
         auto term=count==3?membrane(e,x[0],x[1],x[2]):bending(e,x[0],x[1],x[2],x[3]);
         if(!term.valid)E=NAN;grad+=term.g[corner];E+=term.energy*(shared?1.f/float(count):1.f);
-        if(count==3)for(uint pad=0;pad<2;++pad){
-            auto t=padTerm(obj.pads[pad],x,old,c);
+        if(count==3 && obj.padMask[idx].bits)for(uint pad=0;pad<2;++pad){
+            if(!(obj.padMask[idx].bits & (1u<<pad)))continue;
+            auto t=padTerm(obj.pads[pad],x,old,c,obj.padMask[idx].prior[pad]);
             grad-=t.nowWeights[corner+1]*t.normalForce+t.oldWeights[corner+1]*t.frictionForce;E+=t.energy*(shared?1.f/3.f:1.f);
+        }
         }
     }
     for(uint j=lane;j<obj.degrees[i];j+=32){

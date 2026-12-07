@@ -12,6 +12,11 @@ struct Config {
 struct PadMotion {
     Q start, end, bodyOrigin, properties;
 }; // properties = friction, stiffness N/m, enabled, reserved
+// Closest points in the accepted mesh remain fixed for every trial in this substep.
+struct PadCandidates {
+    Stencil prior[2];
+    unsigned int bits;
+};
 struct PadResult {
     Q force, torque;
 }; // wrench on the rigid body at its origin

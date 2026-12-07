@@ -3,13 +3,9 @@
 namespace nccloth {
 using namespace metal;
 struct PadTerm {float3 normalForce,frictionForce,normalPoint,frictionPoint;float4 nowWeights,oldWeights;float energy;};
-inline PadTerm padTerm(PadMotion p,thread const float3* x,thread const float3* old,constant Config& c){
+inline PadTerm padTerm(PadMotion p,thread const float3* x,thread const float3* old,constant Config& c,Stencil was){
     PadTerm v={};if(!p.properties.z)return v;
-    float radius=max(p.start.w,p.end.w)+(p.properties.w>0?p.properties.w:c.material.y);
-    bool farNow=any(p.end.xyz<min(x[0],min(x[1],x[2]))-radius)||any(p.end.xyz>max(x[0],max(x[1],x[2]))+radius);
-    bool farOld=any(p.start.xyz<min(old[0],min(old[1],old[2]))-radius)||any(p.start.xyz>max(old[0],max(old[1],old[2]))+radius);
-    if(farNow&&farOld)return v;
-    auto now=vertexTriangle(p.end.xyz,x[0],x[1],x[2]),was=vertexTriangle(p.start.xyz,old[0],old[1],old[2]);
+    auto now=vertexTriangle(p.end.xyz,x[0],x[1],x[2]);
     float dist=length(now.difference),prior=length(was.difference),skin=p.properties.w>0?p.properties.w:c.material.y;
     float penetration=max(0.f,p.end.w+skin-dist),load=p.properties.y*penetration;
     float load0=p.properties.y*max(0.f,p.start.w+skin-prior);
@@ -21,6 +17,22 @@ inline PadTerm padTerm(PadMotion p,thread const float3* x,thread const float3* o
     v.energy=.5f*load*penetration+p.properties.x*load0*(smooth-c.world.w);
     v.nowWeights=now.weights;v.oldWeights=was.weights;v.normalPoint=p.end.xyz-now.difference;
     for(uint a=0;a<3;++a)v.frictionPoint-=was.weights[a+1]*x[a];return v;
+}
+inline void padTermsForFace(device const float4* x, device const float4* old,
+        device const Element* elements, device const PadMotion* pads, device float4* parts,
+        device PadResult* wrench, device const PadCandidates* mask, constant Config& cfg, uint face){
+    uint3 v=elements[face].nodes.xyz;
+    for(uint j=0;j<2;++j){
+        uint k=6*face+3*j;parts[k]=parts[k+1]=parts[k+2]=float4(0);wrench[face*2+j]={};
+        if(!(mask[face].bits & (1u<<j)))continue;
+        PadMotion p=pads[j];
+        float3 cur[3],was[3];
+        for(uint a=0;a<3;++a){cur[a]=x[v[a]].xyz;was[a]=old[v[a]].xyz;}
+        PadTerm t=padTerm(p,cur,was,cfg,mask[face].prior[j]);
+        for(uint a=0;a<3;++a)parts[k+a]=float4(-t.nowWeights[a+1]*t.normalForce-t.oldWeights[a+1]*t.frictionForce,a==0?t.energy:0);
+        wrench[face*2+j]={float4(t.normalForce+t.frictionForce,0),float4(cross(t.normalPoint-p.bodyOrigin.xyz,t.normalForce)
+                          +cross(t.frictionPoint-p.bodyOrigin.xyz,t.frictionForce),0)};
+    }
 }
 // Immutable during the implicit substep. Continuous checks still use the moving features.
 inline Pair contactFrame(bool vt,uint4 ids,Stencil r,float prior,device const float4* old){

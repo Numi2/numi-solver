@@ -19,10 +19,18 @@ class Device {
     std::map<std::string, id<MTLComputePipelineState>> pipelines_;
 
   public:
+    id<MTLResidencySet> residency = nil;
     id<MTLDevice> device;
     id<MTLLibrary> library;
     Device(id<MTLDevice> device, NSString *path) : device(device) {
         NSError *err = nil;
+        if (@available(macOS 15.0, iOS 18.0, *)) {
+            if ([device supportsFamily:MTLGPUFamilyApple6]) {
+                auto desc = [MTLResidencySetDescriptor new];
+                desc.label = @"Cloth programs and working storage";
+                residency = [device newResidencySetWithDescriptor:desc error:nil];
+            }
+        }
         library = [device newLibraryWithURL:[NSURL fileURLWithPath:path] error:&err];
         if (!library)
             throw std::runtime_error(err.localizedDescription.UTF8String ?: "Metal library unavailable");
@@ -32,6 +40,7 @@ class Device {
                         : [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
         if (!b)
             throw std::runtime_error("Could not allocate cloth GPU buffer");
+        if (@available(macOS 15.0,iOS 18.0,*)) [residency addAllocation:b];
         return b;
     }
     id<MTLComputePipelineState> pipeline(const char *name) {
@@ -42,9 +51,20 @@ class Device {
         auto fn = [library newFunctionWithName:[NSString stringWithUTF8String:name]];
         if (!fn)
             throw std::runtime_error(std::string("Missing Metal function ") + name);
-        auto p = [device newComputePipelineStateWithFunction:fn error:&err];
+        auto descriptor = [MTLComputePipelineDescriptor new];
+        descriptor.computeFunction = fn;
+        NSString *entry = fn.name;
+        if ([entry isEqualToString:@"cloth_vertex_descent_parallel"]) {
+            descriptor.maxTotalThreadsPerThreadgroup = 224;
+            descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+        } else if ([entry hasPrefix:@"cloth_"]) {
+            descriptor.maxTotalThreadsPerThreadgroup = 128;
+        }
+        auto p = [device newComputePipelineStateWithDescriptor:descriptor options:MTLPipelineOptionNone
+                                                   reflection:nil error:&err];
         if (!p || p.threadExecutionWidth != 32)
             throw std::runtime_error(err.localizedDescription.UTF8String ?: "Requires 32-wide Metal SIMD groups");
+        if (@available(macOS 15.0,iOS 18.0,*)) [residency addAllocation:p];
         pipelines_[name] = p;
         return p;
     }

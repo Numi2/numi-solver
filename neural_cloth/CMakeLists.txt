@@ -1,13 +1,13 @@
 set(cloth_lib "${CMAKE_CURRENT_BINARY_DIR}/NumiNeuralCloth.metallib")
 add_custom_command(OUTPUT "${cloth_lib}"
-    COMMAND xcrun -sdk macosx metal -std=metal3.1 -fno-fast-math -c "${CMAKE_CURRENT_SOURCE_DIR}/NeuralCloth.metal" -o "${CMAKE_CURRENT_BINARY_DIR}/NeuralCloth.air"
-    COMMAND xcrun -sdk macosx metal -std=metal3.1 -fno-fast-math -c "${CMAKE_CURRENT_SOURCE_DIR}/ClothStep.metal" -o "${CMAKE_CURRENT_BINARY_DIR}/ClothStep.air"
-    COMMAND xcrun -sdk macosx metal -std=metal3.1 -fno-fast-math -c "${CMAKE_CURRENT_SOURCE_DIR}/Integrator.metal" -o "${CMAKE_CURRENT_BINARY_DIR}/Integrator.air"
-    COMMAND xcrun -sdk macosx metal -std=metal3.1 -fno-fast-math -c "${CMAKE_CURRENT_SOURCE_DIR}/Preconditioner.metal" -o "${CMAKE_CURRENT_BINARY_DIR}/Preconditioner.air"
-    COMMAND xcrun -sdk macosx metal -std=metal3.1 -fno-fast-math -c "${CMAKE_CURRENT_SOURCE_DIR}/FingerContact.metal" -o "${CMAKE_CURRENT_BINARY_DIR}/FingerContact.air"
-    COMMAND xcrun -sdk macosx metal -std=metal3.1 -fno-fast-math -c "${CMAKE_CURRENT_SOURCE_DIR}/Numerical.metal" -o "${CMAKE_CURRENT_BINARY_DIR}/Numerical.air"
-    COMMAND xcrun -sdk macosx metal -std=metal3.1 -fno-fast-math -c "${CMAKE_CURRENT_SOURCE_DIR}/VertexDescent.metal" -o "${CMAKE_CURRENT_BINARY_DIR}/VertexDescent.air"
-    COMMAND xcrun -sdk macosx metal -std=metal3.1 -fno-fast-math -c "${CMAKE_CURRENT_SOURCE_DIR}/Newton.metal" -o "${CMAKE_CURRENT_BINARY_DIR}/Newton.air"
+    COMMAND xcrun -sdk macosx metal -std=metal3.1 -Os -fno-fast-math -c "${CMAKE_CURRENT_SOURCE_DIR}/NeuralCloth.metal" -o "${CMAKE_CURRENT_BINARY_DIR}/NeuralCloth.air"
+    COMMAND xcrun -sdk macosx metal -std=metal3.1 -Os -fno-fast-math -c "${CMAKE_CURRENT_SOURCE_DIR}/ClothStep.metal" -o "${CMAKE_CURRENT_BINARY_DIR}/ClothStep.air"
+    COMMAND xcrun -sdk macosx metal -std=metal3.1 -Os -fno-fast-math -c "${CMAKE_CURRENT_SOURCE_DIR}/Integrator.metal" -o "${CMAKE_CURRENT_BINARY_DIR}/Integrator.air"
+    COMMAND xcrun -sdk macosx metal -std=metal3.1 -Os -fno-fast-math -c "${CMAKE_CURRENT_SOURCE_DIR}/Preconditioner.metal" -o "${CMAKE_CURRENT_BINARY_DIR}/Preconditioner.air"
+    COMMAND xcrun -sdk macosx metal -std=metal3.1 -Os -fno-fast-math -c "${CMAKE_CURRENT_SOURCE_DIR}/FingerContact.metal" -o "${CMAKE_CURRENT_BINARY_DIR}/FingerContact.air"
+    COMMAND xcrun -sdk macosx metal -std=metal3.1 -Os -fno-fast-math -c "${CMAKE_CURRENT_SOURCE_DIR}/Numerical.metal" -o "${CMAKE_CURRENT_BINARY_DIR}/Numerical.air"
+    COMMAND xcrun -sdk macosx metal -std=metal3.1 -Os -fno-fast-math -c "${CMAKE_CURRENT_SOURCE_DIR}/VertexDescent.metal" -o "${CMAKE_CURRENT_BINARY_DIR}/VertexDescent.air"
+    COMMAND xcrun -sdk macosx metal -std=metal3.1 -Os -fno-fast-math -c "${CMAKE_CURRENT_SOURCE_DIR}/Newton.metal" -o "${CMAKE_CURRENT_BINARY_DIR}/Newton.air"
     COMMAND xcrun -sdk macosx metallib "${CMAKE_CURRENT_BINARY_DIR}/Newton.air" "${CMAKE_CURRENT_BINARY_DIR}/VertexDescent.air" "${CMAKE_CURRENT_BINARY_DIR}/Numerical.air" "${CMAKE_CURRENT_BINARY_DIR}/FingerContact.air" "${CMAKE_CURRENT_BINARY_DIR}/Preconditioner.air" "${CMAKE_CURRENT_BINARY_DIR}/NeuralCloth.air" "${CMAKE_CURRENT_BINARY_DIR}/ClothStep.air" "${CMAKE_CURRENT_BINARY_DIR}/Integrator.air" -o "${cloth_lib}"
     DEPENDS Tangent.metalh PileCompression.h NeuralCloth.metal ClothStep.metal Integrator.metal ClothTypes.h Closest.h ClothEnergy.h Preconditioner.metal FingerContact.metal Numerical.metal VertexDescent.metal ContactTerms.metalh LocalObjective.metalh Newton.metal VERBATIM)
 add_custom_target(numi_cloth_shaders DEPENDS "${cloth_lib}")

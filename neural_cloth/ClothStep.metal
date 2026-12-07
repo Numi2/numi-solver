@@ -30,7 +30,8 @@ kernel void cloth_packet_bounds(device const float4* x [[buffer(0)]],device cons
 kernel void cloth_pairs(device const float4* x [[buffer(0)]],device const Element* elems [[buffer(1)]],
                         device const uint2* edges [[buffer(2)]],device Pair* pairs [[buffer(3)]],
                         device uint* counts [[buffer(4)]],device atomic_uint* status [[buffer(5)]],
-                        device const float4* boxes [[buffer(6)]],constant Config& cfg [[buffer(7)]],uint row [[thread_position_in_grid]]){
+                        device const float4* boxes [[buffer(6)]],constant Config& cfg [[buffer(7)]],uint tid [[thread_position_in_grid]],uint lane [[thread_index_in_simdgroup]]){
+    uint row=tid/32;
     uint n=cfg.counts.x, found=0;bool vt=row<n;
     uint2 a=vt?uint2(row):edges[row-n];
     float3 a0=x[a.x].xyz,a1=x[a.y].xyz,lo=min(a0,a1),hi=max(a0,a1);
@@ -38,34 +39,47 @@ kernel void cloth_pairs(device const float4* x [[buffer(0)]],device const Elemen
     float margin=2*cfg.world.z+cfg.material.y+1.e-6f;
     uint first=vt?0:row-n+1, last=vt?cfg.counts.y:cfg.counts.z;
     uint facePackets=(cfg.counts.y+packetWidth-1)/packetWidth;
-    for(uint j=first;j<last;++j){
-        if(cfg.limits.w==0 && (j==first || j%packetWidth==0)){
+    // One SIMD group owns a query. A prefix sum preserves canonical feature order.
+    for(uint base=first; base<last; base+=32){
+        uint j=base+lane;
+        bool keep=false,invalid=false;
+        uint4 ids=0;
+        float dist=0;
+        Pair pair={};
+        do {
+            if(j>=last)break;
             uint packet=(vt?0:facePackets)+j/packetWidth;
-            if(!nearBox(lo,hi,boxes[2*packet].xyz,boxes[2*packet+1].xyz,margin)){
-                j=(j/packetWidth+1)*packetWidth-1;continue;
-            }
+            if(cfg.limits.w==0 && !nearBox(lo,hi,boxes[2*packet].xyz,boxes[2*packet+1].xyz,margin))break;
+            uint3 b;
+            if(vt)b=elems[j].nodes.xyz;
+            else{uint2 e=edges[j];b=uint3(e,e.y);}
+            if(any(b==a.x)||any(b==a.y))break;
+            float3 b0=x[b.x].xyz,b1=x[b.y].xyz,b2=x[b.z].xyz;
+            if(!nearBox(lo,hi,min(b0,min(b1,b2)),max(b0,max(b1,b2)),margin))break;
+            ids=vt?uint4(row,b):uint4(a,b.xy);
+            auto st=stencil(vt,ids,x);dist=length(st.difference);
+            if(!isfinite(dist)||dist<1.e-7f){invalid=true;break;}
+            if(dist>margin)break;
+            keep=true;
+            pair=contactFrame(vt,ids,st,dist,x);
+        }while(false);
+        uint pos=found+simd_prefix_exclusive_sum(uint(keep));
+        uint overflow=simd_min(keep && pos>=cfg.limits.x ? lane : 32u);
+        if(invalid && lane<overflow)fail(status,InitialIntersection);
+        if(keep){
+            if(pos<cfg.limits.x)pairs[row*cfg.limits.x+pos]=pair;
+            else fail(status,PairOverflow);
         }
-        uint3 b;
-        if(vt)b=elems[j].nodes.xyz;
-        else{uint2 e=edges[j];b=uint3(e,e.y);}
-        if(any(b==a.x)||any(b==a.y))continue;
-        float3 b0=x[b.x].xyz,b1=x[b.y].xyz,b2=x[b.z].xyz;
-        if(!nearBox(lo,hi,min(b0,min(b1,b2)),max(b0,max(b1,b2)),margin))continue;
-        uint4 ids=vt?uint4(row,b):uint4(a,b.xy);
-        auto st=stencil(vt,ids,x);float dist=length(st.difference);
-        if(!isfinite(dist)||dist<1.e-7f){fail(status,InitialIntersection);continue;}
-        if(dist>margin)continue;
-        if(found>=cfg.limits.x){fail(status,PairOverflow);break;}
-        pairs[row*cfg.limits.x+found++]=contactFrame(vt,ids,st,dist,x);
+        found=min(cfg.limits.x,found+simd_sum(uint(keep)));
+        if(overflow<32u)break;
     }
-    // VT/EE distances can both be positive when an edge already pierces a face.
-    if(!vt)for(uint j=0;j<cfg.counts.y;++j){
-        if(cfg.limits.w==0 && j%packetWidth==0){
+    if(!vt)for(uint j=lane;j<cfg.counts.y;j+=32){
+        if(cfg.limits.w==0){
             uint packet=j/packetWidth;
             // Expand for the reconstructed triangle endpoints used by the exact piercing test.
             float scale=max(1.f,max(length(boxes[2*packet].xyz),length(boxes[2*packet+1].xyz)));
             if(!nearBox(lo,hi,boxes[2*packet].xyz,boxes[2*packet+1].xyz,1.e-7f+4.f*FLT_EPSILON*scale)){
-                j+=packetWidth-1;continue;
+                continue;
             }
         }
         uint3 face=elems[j].nodes.xyz;
@@ -78,7 +92,7 @@ kernel void cloth_pairs(device const float4* x [[buffer(0)]],device const Elemen
         auto closest=vertexTriangle(hit,b,b+e,b+f);
         if(dot(closest.difference,closest.difference)<1.e-14f)fail(status,InitialIntersection);
     }
-    counts[row]=found;
+    if(lane==0)counts[row]=found;
 }
 // Compact active pairs in stable query/feature order. The incidence lists are
 // filled serially in this same order to keep the contact sums reproducible.
@@ -113,9 +127,20 @@ kernel void cloth_pair_force(device const float4* x [[buffer(0)]],device const f
     out[i]=selfTerm(pairs[slot],cur,was,c);
 }
 kernel void cloth_elements(device const float4* x [[buffer(0)]], device const Element* elements [[buffer(1)]],
-                           device float4* parts [[buffer(2)]],device atomic_uint* status [[buffer(3)]],
-                           constant Config& c [[buffer(4)]],uint i [[thread_position_in_grid]]){
+        device float4* parts [[buffer(2)]],device atomic_uint* status [[buffer(3)]],
+        device const float4* old [[buffer(4)]],device const PadMotion* pads [[buffer(5)]],
+        device float4* padParts [[buffer(6)]],device PadResult* padWrenches [[buffer(7)]],
+        device const PadCandidates* padMask [[buffer(8)]], constant Config& c [[buffer(9)]],
+        device const float4* reference [[buffer(10)]],constant uint& mode [[buffer(11)]],
+        device const uint* initialStatus [[buffer(12)]],uint i [[thread_position_in_grid]]){
+    if(mode!=1 && i<c.counts.y)padTermsForFace(x,old,elements,pads,padParts,padWrenches,padMask,c,i);
     Element e=elements[i];uint4 ids=e.nodes;
+    if(mode==2 && !initialStatus[0]){
+        bool same=true;
+        for(uint k=0;k<(i<c.counts.y?3u:4u);++k)
+            same=same && all(as_type<uint3>(x[ids[k]].xyz)==as_type<uint3>(reference[ids[k]].xyz));
+        if(same)return;
+    }
     Variation v=i<c.counts.y?membrane(e,x[ids.x].xyz,x[ids.y].xyz,x[ids.z].xyz):
                       bending(e,x[ids.x].xyz,x[ids.y].xyz,x[ids.z].xyz,x[ids.w].xyz);
     if(!v.valid || !isfinite(v.energy))fail(status,BadElement);
@@ -160,15 +185,29 @@ kernel void cloth_pair_limit(device const float4* x [[buffer(0)]],device const f
     }
     atomic_fetch_min_explicit(fraction,as_type<uint>(alpha),memory_order_relaxed);
 }
+inline float4 boundedDirection(float3 input,float3 origin,float3 accepted,bool pinned,
+        device atomic_uint* status,constant Config& c){
+    if(!all(isfinite(input))){fail(status,BadStep);return float4(0);}
+    float3 p=origin+input,from=p-accepted;
+    float size=length(from);if(size>c.world.z)p=accepted+from*(c.world.z/size);
+    p.z=max(c.world.x+1.e-6f,p.z);
+    return float4(pinned?float3(0):p-origin,0);
+}
+kernel void cloth_inertial_direction(device const float4* old [[buffer(0)]],device const float4* velocity [[buffer(1)]],
+        device float4* candidate [[buffer(2)]],device float4* delta [[buffer(3)]],device const uint* pins [[buffer(4)]],
+        device atomic_uint* status [[buffer(5)]],device uint* fraction [[buffer(6)]],
+        constant Config& c [[buffer(7)]],uint i [[thread_position_in_grid]]){
+    float dt=c.material.x;
+    float3 input=dt*velocity[i].xyz+float3(0,0,dt*dt*c.world.y);
+    candidate[i]=old[i];
+    delta[i]=boundedDirection(input,old[i].xyz,old[i].xyz,pins[i]!=0,status,c);
+    if(i==0)fraction[0]=as_type<uint>(1.f);
+}
 kernel void cloth_bound(device const float4* x [[buffer(0)]],device const float4* old [[buffer(1)]],
                         device const float4* input [[buffer(2)]],device float4* delta [[buffer(3)]],
                         device const uint* pins [[buffer(4)]],device atomic_uint* status [[buffer(5)]],
                         constant Config& c [[buffer(6)]],uint i [[thread_position_in_grid]]){
-    if(!all(isfinite(input[i].xyz))){fail(status,BadStep);delta[i]=0;return;}
-    float3 p=x[i].xyz+input[i].xyz,from=p-old[i].xyz;
-    float size=length(from);if(size>c.world.z)p=old[i].xyz+from*(c.world.z/size);
-    p.z=max(c.world.x+1.e-6f,p.z);
-    delta[i]=float4(pins[i]?float3(0):p-x[i].xyz,0);
+    delta[i]=boundedDirection(input[i].xyz,x[i].xyz,old[i].xyz,pins[i]!=0,status,c);
 }
 kernel void cloth_apply(device float4* x [[buffer(0)]],device float4* delta [[buffer(1)]],
                         device const uint* fraction [[buffer(2)]],uint i [[thread_position_in_grid]]){

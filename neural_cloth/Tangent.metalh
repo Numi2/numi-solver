@@ -1,34 +1,42 @@
 // Element tangents are constant throughout a single Newton linear solve.
 // Reuse them across every Krylov product, then rebuild at the next iterate.
 inline Variation elementVariation(Element e,bool triangle,thread float3* x,thread float3* old,
-                                   device const PadMotion* pads,constant Config& c){
+                                   device const PadMotion* pads,constant Config& c,device const PadCandidates* mask,uint face,bool elasticOnly){
     auto v=triangle?membrane(e,x[0],x[1],x[2]):bending(e,x[0],x[1],x[2],x[3]);
-    if(triangle)for(uint p=0;p<2;++p){
-        auto t=padTerm(pads[p],x,old,c);
+    if(triangle && !elasticOnly && mask[face].bits)for(uint p=0;p<2;++p){
+        if(!(mask[face].bits & (1u<<p)))continue;
+        auto t=padTerm(pads[p],x,old,c,mask[face].prior[p]);
         for(uint k=0;k<3;++k)v.g[k]-=t.nowWeights[k+1]*t.normalForce+t.oldWeights[k+1]*t.frictionForce;
     }
     return v;
 }
 kernel void cloth_tangent_build(device const float4* x [[buffer(0)]],device const float4* old [[buffer(1)]],
         device const Element* elements [[buffer(2)]],device const PadMotion* pads [[buffer(3)]],
-        device float4* matrix [[buffer(4)]],device const NewtonState* state [[buffer(5)]],constant Config& c [[buffer(6)]],
+        device float4* matrix [[buffer(4)]],device const NewtonState* state [[buffer(5)]],constant Config& c [[buffer(6)]],device const PadCandidates* mask [[buffer(7)]],
+        device const float4* preparedPosition [[buffer(8)]],constant uint& mode [[buffer(9)]],
         uint tid [[thread_position_in_grid]]){
-    if(!state->run)return;
+    if((mode!=1 && !state->run) || tid>=12*c.counts.w)return;
     uint j=tid/12,col=tid%12,cornerIndex=col/3,axis=col%3;
     bool tri=j<c.counts.y;uint n=tri?3:4;
     if(cornerIndex>=n)return;
     Element e=elements[j];float3 a[4],b[4],was[4];
     for(uint k=0;k<n;++k){a[k]=b[k]=x[e.nodes[k]].xyz;was[k]=old[e.nodes[k]].xyz;}
+    if(mode==2 && (!tri || !mask[j].bits)){
+        bool same=true;
+        for(uint k=0;k<n;++k)same=same && all(as_type<uint3>(a[k])==as_type<uint3>(preparedPosition[e.nodes[k]].xyz));
+        if(same)return;
+    }
     float eps=2.e-5f;
     a[cornerIndex][axis]+=eps;b[cornerIndex][axis]-=eps;
-    auto plus=elementVariation(e,tri,a,was,pads,c),minus=elementVariation(e,tri,b,was,pads,c);
+    
+    auto plus=elementVariation(e,tri,a,was,pads,c,mask,j,mode==1),minus=elementVariation(e,tri,b,was,pads,c,mask,j,mode==1);
     float span=a[cornerIndex][axis]-b[cornerIndex][axis];
     for(uint k=0;k<n;++k)matrix[j*48+k*12+col]=float4((plus.g[k]-minus.g[k])/span,0);
 }
 kernel void cloth_tangent_rows(device const float4* elements [[buffer(0)]],device const uint* offsets [[buffer(1)]],
         device const uint* pieces [[buffer(2)]],device float4* matrix [[buffer(3)]],device const NewtonState* s [[buffer(4)]],
-        uint tid [[thread_position_in_grid]]){
-    if(!s->run)return;
+        constant uint& count [[buffer(5)]],uint tid [[thread_position_in_grid]]){
+    if(!s->run || tid>=count)return;
     uint block=tid/3,col=tid%3;float3 sum=0;
     for(uint k=offsets[block];k<offsets[block+1];++k)sum+=elements[pieces[k]*3+col].xyz;
     matrix[tid]=float4(sum,0);

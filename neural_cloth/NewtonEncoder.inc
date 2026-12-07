@@ -26,8 +26,11 @@ void ClothSolver::allocateTangent() {
     tangent_=gpu_.allocate(size_t(config_.counts.w)*48*16);
 }
 void ClothSolver::newton(Command cmd, simd_float2 tolerance) {
-    gpu_.encode(cmd, "cloth_newton_begin", 1, {status_, newtonArgs_, newtonState_, repaired_}, &n_, 4);
     if (assembled) allocateTangent();
+    unsigned rowsPerGroup = n_ <= 256 ? 1 : 4;
+    simd_uint4 sizes = {n_, config_.counts.w * 12u, unsigned(rowMatrix_.length/16), rowsPerGroup};
+    gpu_.encode(cmd, "cloth_newton_begin", 1, {status_, newtonArgs_, newtonState_, repaired_}, &sizes, sizeof(sizes));
+    unsigned matrixWords = sizes.z;
     auto enc = [cmd computeCommandEncoder];
     enc.label = @"Damped numerical cloth correction";
     auto bind = [&](const char *name, std::initializer_list<Buffer> buffers) {
@@ -37,23 +40,30 @@ void ClothSolver::newton(Command cmd, simd_float2 tolerance) {
             [enc setBuffer:b offset:0 atIndex:i++];
     };
     auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
-    auto group = [&]() {
-        [enc dispatchThreads:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    auto dispatch = [&](unsigned slot, unsigned width) {
+        [enc dispatchThreadgroupsWithIndirectBuffer:newtonArgs_ indirectBufferOffset:slot*12
+                              threadsPerThreadgroup:MTLSizeMake(width,1,1)];
         barrier();
     };
-    auto area = [&](bool wave) {
-        [enc dispatchThreadgroupsWithIndirectBuffer:newtonArgs_
-                               indirectBufferOffset:wave ? 0 : 12
-                              threadsPerThreadgroup:MTLSizeMake(wave ? 128 : 64, 1, 1)];
-        barrier();
+    auto group = [&]() { dispatch(2,32); };
+    auto area = [&](bool wave, bool line = false) {
+        dispatch((line ? 5u : 0u) + (wave ? 0u : 1u), wave ? 32u * rowsPerGroup : 64u);
     };
     auto field = [&](Buffer x, Buffer g, unsigned phase) {
+        bind("cloth_field_elements", {x,positions,elements_,pads,padMask_,parts_,padParts_,newtonState_});
+        [enc setBytes:&config_ length:sizeof(config_) atIndex:8];
+        [enc setBytes:&phase length:sizeof(phase) atIndex:9];
+        [enc dispatchThreads:MTLSizeMake(config_.counts.w,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+        barrier();
         bind("cloth_newton_field", {x, positions, velocity, elements_, offsets_, entries_, pads, pairs_, slots_,
                                     incidence_, degrees_, net_.pins, g});
         [enc setBytes:&config_ length:sizeof(config_) atIndex:13];
         [enc setBuffer:newtonState_ offset:0 atIndex:14];
         [enc setBytes:&phase length:4 atIndex:15];
-        area(true);
+        [enc setBuffer:padMask_ offset:0 atIndex:16];
+        [enc setBuffer:parts_ offset:0 atIndex:17];
+        [enc setBuffer:padParts_ offset:0 atIndex:18];
+        area(true, phase == 2);
     };
     // A shorter final linear correction avoids oversolving the last local model.
     constexpr unsigned cachedIterations[] = {11, 10, 10, 6};
@@ -63,11 +73,15 @@ void ClothSolver::newton(Command cmd, simd_float2 tolerance) {
         if (assembled) {
             bind("cloth_tangent_build", {candidate, positions, elements_, pads, tangent_, newtonState_});
             [enc setBytes:&config_ length:sizeof(config_) atIndex:6];
-            [enc dispatchThreads:MTLSizeMake(config_.counts.w*12,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
-            barrier();
+            [enc setBuffer:padMask_ offset:0 atIndex:7];
+            Buffer reference = initialLinearization_ ?: positions;
+            [enc setBuffer:reference offset:0 atIndex:8];
+            unsigned mode = outer==0 && initialLinearization_ ? 2 : 0;
+            [enc setBytes:&mode length:4 atIndex:9];
+            dispatch(3,64);
             bind("cloth_tangent_rows", {tangent_, blockStarts_, blockPieces_, rowMatrix_, newtonState_});
-            [enc dispatchThreads:MTLSizeMake(rowMatrix_.length/16,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
-            barrier();
+            [enc setBytes:&matrixWords length:sizeof(unsigned) atIndex:5];
+            dispatch(4,64);
         }
         if (assembled) {
             bind("cloth_tangent_contacts", {candidate, positions, pairs_, slots_, total_, pairResult_, newtonState_});
@@ -108,11 +122,12 @@ void ClothSolver::newton(Command cmd, simd_float2 tolerance) {
             [enc setBytes:&config_ length:sizeof(config_) atIndex:4];
             [enc setBytes:&scale length:4 atIndex:5];
             [enc setBuffer:newtonState_ offset:0 atIndex:6];
-            area(false);
+            area(false, true);
             field(newtonTrial_, newtonGradient_, 2);
             bind("cloth_newton_line", {newtonTrial_, newtonGradient_, candidate, newtonState_, net_.pins});
             [enc setBytes:&n_ length:4 atIndex:5];
-            group();
+            [enc setBuffer:newtonArgs_ offset:0 atIndex:6];
+            dispatch(7,32);
         }
         bind("cloth_newton_done", {newtonState_, newtonArgs_, status_, receipt});
         [enc setBytes:&tolerance length:8 atIndex:4];
@@ -120,4 +135,5 @@ void ClothSolver::newton(Command cmd, simd_float2 tolerance) {
         barrier();
     }
     [enc endEncoding];
+    initialLinearization_ = nil;
 }

@@ -34,7 +34,7 @@ static void compare(Device &gpu, const Mesh &m, const char *scene,
       if (!full)
         gpu.encode(cmd, "cloth_packet_bounds", blocks, {x, faces, edges, boxes},
                    &c, sizeof(c));
-      gpu.encode(cmd, "cloth_pairs", rows,
+      gpu.encode(cmd, "cloth_pairs", size_t(rows) * 32,
                  {x, faces, edges, pairs, counts, status, boxes}, &c,
                  sizeof(c));
       [cmd commit];
