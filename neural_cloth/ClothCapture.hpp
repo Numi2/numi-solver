@@ -35,15 +35,19 @@ class Capture {
     Capture(const std::string &path, const Mesh &mesh, const std::string &scene, float dt, const Material &mat,
             const std::string &method, float friction, unsigned iters, unsigned substeps = 1,
             unsigned repairSweeps = 12, const std::string &worldHash = "", const std::string &shaderHash = "",
-            bool newton = true, unsigned learned = 1, const std::string &rigHash = "") {
+            bool newton = true, unsigned learned = 1, const std::string &rigHash = "",
+            FrictionLaw frictionLaw = FrictionLaw::fixedDistance) {
         if (path.empty())
             return;
         out_.open(path);
         if (!out_)
             throw std::runtime_error("Could not create cloth recording");
-        out_ << std::setprecision(9) << "{\"format\":\"numi.cloth.v1\",\"scene\":\"" << scene
+        const bool speedBased = frictionLaw == FrictionLaw::fixedSpeed;
+        out_ << std::setprecision(9) << "{\"format\":\"" << (speedBased ? "numi.cloth.v2" : "numi.cloth.v1");
+        if (speedBased) out_ << "\",\"frictionLaw\":\"fixed-speed";
+        out_ << "\",\"scene\":\"" << scene
              << "\",\"solverCodeSHA256\":\"" << NUMI_CLOTH_CODE_ID << "\",\"rigAssetsSHA256\":\"" << rigHash
-             << "\",\"schemaRevision\":3,\"controlSubsteps\":" << substeps << ",\"repairSweeps\":" << repairSweeps
+             << "\",\"schemaRevision\":" << (speedBased ? 4 : 3) << ",\"controlSubsteps\":" << substeps << ",\"repairSweeps\":" << repairSweeps
              << ",\"newton\":" << (newton ? "true" : "false") << ",\"learnedIterations\":" << learned
              << ",\"shaderSHA256\":\"" << shaderHash << "\",\"worldSHA256\":\"" << worldHash
              << "\",\"optimizerWeightsSHA256\":"

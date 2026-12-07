@@ -11,7 +11,7 @@ template <class T> Buffer upload(Device &gpu, const std::vector<T> &values) {
     return gpu.allocate(sizeof(T) * values.size(), values.data());
 }
 ClothSolver::ClothSolver(Device &gpu, const Mesh &mesh, const std::string &weights, unsigned iterations, float dt,
-                         unsigned pairsPerQuery, ProposalMode mode)
+                         unsigned pairsPerQuery, ProposalMode mode, FrictionLaw frictionLaw)
     : gpu_(gpu), n_((unsigned)mesh.rest.size()),
       rows_(n_ + (unsigned)mesh.edges.size()) {
     if (!pairsPerQuery || pairsPerQuery > 256 || !std::isfinite(dt) || dt <= 0 || dt > .02f || !iterations ||
@@ -30,6 +30,11 @@ ClothSolver::ClothSolver(Device &gpu, const Mesh &mesh, const std::string &weigh
                {pairsPerQuery, 0, iterations, 0},
                {dt, .0015f, 180, .5f},
                {0, -9.81f, .010f, 1.e-4f}};
+    // world.w smooths tangential slip in metres. Scale that distance with dt
+    // to preserve a 0.02 m/s transition speed at all temporal resolutions.
+    // The authored 5 ms step retains its original floating-point coefficient.
+    if (frictionLaw == FrictionLaw::fixedSpeed && dt != .005f)
+        config_.world.w = dt * .02f;
     std::vector<uint32_t> byColor;
     for (unsigned c = 0; c < mesh.colorCount; ++c) {
         colorOffsets_.push_back(unsigned(byColor.size()));

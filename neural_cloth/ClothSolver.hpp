@@ -11,6 +11,7 @@ struct Receipt {
     float pad;
 };
 enum class ProposalMode { configurable, fixedTangent };
+enum class FrictionLaw { fixedDistance, fixedSpeed };
 struct IncidenceBuffers {
     Buffer pairs, counts, slots, incidence, degrees, total, status, cursors, layout;
 };
@@ -63,7 +64,8 @@ class ClothSolver {
     void restoreTickOnFailure(Command cmd);
     void validatePads(Command cmd, Buffer actualPads);
     ClothSolver(Device &gpu, const Mesh &m, const std::string &weights, unsigned iterations, float dt,
-                unsigned pairsPerQuery = 96, ProposalMode mode = ProposalMode::configurable);
+                unsigned pairsPerQuery = 96, ProposalMode mode = ProposalMode::configurable,
+                FrictionLaw frictionLaw = FrictionLaw::fixedDistance);
     // Candidate and its history are private until the world's acceptance decision.
     // Build the collision graph for the current positions without stepping. Its status
     // must be consumed by the next prepare on the same geometry after this command completes.
