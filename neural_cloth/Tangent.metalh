@@ -65,6 +65,8 @@ kernel void cloth_tangent_contacts(device const float4* x [[buffer(0)]],device c
     }
     blocks[i]=h;
 }
+inline float3 directionAt(device const Krylov* cg,uint i){return cg[i].p.xyz;}
+inline float3 directionAt(threadgroup const packed_float3* directions,uint i){return float3(directions[i]);}
 template<typename Direction, typename Output>
 inline void tangentRow(device const float4* x,device const float4* old,
         device const uint* neighbours,device const uint* offsets,device const PairResult* blocks,
@@ -74,7 +76,7 @@ inline void tangentRow(device const float4* x,device const float4* old,
         device const float4* g,constant Config& c,uint i,uint lane){
     float3 hp=0;
     if(lane==0){
-        float3 p=cg[i].p.xyz,d=x[i].xyz-old[i].xyz;
+        float3 p=directionAt(cg,i),d=x[i].xyz-old[i].xyz;
         hp=old[i].w/(c.material.x*c.material.x)*p;
         if(x[i].z<c.world.x+c.material.y)hp.z+=c.material.z*p.z;
         float load=c.material.z*max(0.f,c.material.y+c.world.x-old[i].z);
@@ -82,14 +84,14 @@ inline void tangentRow(device const float4* x,device const float4* old,
         hp.xy+=c.material.w*load/sm*(p.xy-t*(dot(t,p.xy)/(sm*sm)));
     }
     for(uint k=offsets[i]+lane;k<offsets[i+1];k+=32){
-        float3 p=cg[neighbours[k]].p.xyz;
+        float3 p=directionAt(cg,neighbours[k]);
         hp+=matrix[3*k].xyz*p.x+matrix[3*k+1].xyz*p.y+matrix[3*k+2].xyz*p.z;
     }
     for(uint k=lane;k<degrees[i];k+=32){
         uint key=incidence[i*c.limits.y+k],corner=key%4;auto h=blocks[key/4];
         if(!h.slipWeights.x)continue;
         Pair a=pairs[slots[key/4]];float3 p=0;
-        for(uint q=0;q<4;++q)p+=a.weights[q]*cg[a.nodes[q]].p.xyz;
+        for(uint q=0;q<4;++q)p+=a.weights[q]*directionAt(cg,a.nodes[q]);
         hp+=a.weights[corner]*(h.grad.xyz*p.x+h.weights.xyz*p.y+h.slip.xyz*p.z);
     }
     hp=simd_sum(hp);

@@ -119,24 +119,82 @@ kernel void cloth_krylov_group(device const float4* x [[buffer(0)]],device const
     device const float3x3* inv [[buffer(16)]],constant uint& iterations [[buffer(17)]],
     uint wave [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]],
     uint waves [[simdgroups_per_threadgroup]]) {
-    // Direction vectors and dot products never leave this workgroup during a solve.
-    threadgroup Krylov localCG[128];
+    // SIMD group zero owns four consecutive stripes. Preserve the original dot
+    // product order while keeping each lane's preconditioner and state private.
+    constexpr uint stripes=4;
+    threadgroup packed_float3 directions[128];
     threadgroup float4 localProduct[128];
     threadgroup NewtonState state;
-    uint index=wave*32+lane;
-    if(index==0)state=*s;
-    if(index<c.counts.x)localCG[index]=cg[index];
+    Krylov owned[stripes];
+    float3x3 inverse[stripes];
+    float damping[stripes];
+    if(wave==0){
+        if(lane==0)state=*s;
+        #pragma unroll
+        for(uint stripe=0;stripe<stripes;++stripe){
+            uint i=lane+32*stripe;
+            if(i<c.counts.x){
+                owned[stripe]=cg[i];
+                directions[i]=packed_float3(owned[stripe].p.xyz);
+                inverse[stripe]=inv[i];
+                damping[stripe]=.06f*old[i].w/(c.material.x*c.material.x);
+            }
+        }
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for(uint j=0;j<iterations;++j) {
+    for(uint j=0;j<iterations;++j){
         if(!state.active)break;
         for(uint i=wave;i<c.counts.x;i+=waves)
-            tangentRow(x,old,neighbours,offsets,blocks,pairs,slots,incidence,degrees,pins,localCG,matrix,localProduct,g,c,i,lane);
+            tangentRow(x,old,neighbours,offsets,blocks,pairs,slots,incidence,degrees,pins,directions,matrix,localProduct,g,c,i,lane);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if(wave==0)updateKrylov(g,localProduct,localCG,&state,old,inv,c,1u,lane);
+        if(wave==0){
+            float denom=0,rz=0,previous=state.rz;
+            #pragma unroll
+            for(uint stripe=0;stripe<stripes;++stripe){
+                uint i=lane+32*stripe;
+                if(i<c.counts.x){
+                    float3 hp=localProduct[i].xyz+damping[stripe]*owned[stripe].p.xyz;
+                    owned[stripe].hp=float4(hp,0);
+                    denom+=dot(hp,owned[stripe].p.xyz);
+                }
+            }
+            denom=simd_sum(denom);
+            if(denom>1.e-20f){
+                float alpha=previous/denom;
+                #pragma unroll
+                for(uint stripe=0;stripe<stripes;++stripe){
+                    uint i=lane+32*stripe;
+                    if(i<c.counts.x){
+                        owned[stripe].d.xyz+=alpha*owned[stripe].p.xyz;
+                        owned[stripe].r.xyz-=alpha*owned[stripe].hp.xyz;
+                        float3 z=inverse[stripe]*owned[stripe].r.xyz;
+                        owned[stripe].hp=float4(z,0);
+                        rz+=dot(owned[stripe].r.xyz,z);
+                    }
+                }
+                rz=simd_sum(rz);
+                float beta=rz/max(previous,1.e-24f);
+                #pragma unroll
+                for(uint stripe=0;stripe<stripes;++stripe){
+                    uint i=lane+32*stripe;
+                    if(i<c.counts.x){
+                        owned[stripe].p.xyz=owned[stripe].hp.xyz+beta*owned[stripe].p.xyz;
+                        directions[i]=packed_float3(owned[stripe].p.xyz);
+                    }
+                }
+                if(lane==0){state.rz=rz;if(rz<=1.e-24f)state.active=0;}
+            }else if(lane==0){state.active=0;state.alpha=0;}
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if(index<c.counts.x)cg[index]=localCG[index];
-    if(index==0)*s=state;
+    if(wave==0){
+        #pragma unroll
+        for(uint stripe=0;stripe<stripes;++stripe){
+            uint i=lane+32*stripe;
+            if(i<c.counts.x)cg[i]=owned[stripe];
+        }
+        if(lane==0)*s=state;
+    }
 }
 
 kernel void cloth_newton_trial(device const float4* x [[buffer(0)]],device const float4* old [[buffer(1)]],device const Krylov* cg [[buffer(2)]],
