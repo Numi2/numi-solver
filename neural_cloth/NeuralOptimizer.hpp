@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -17,6 +18,7 @@ namespace nc {
 using Buffer = id<MTLBuffer>;
 using Command = id<MTLCommandBuffer>;
 class Device {
+    mutable std::mutex residencyMutex_;
     id<MTLBinaryArchive> archive_ = nil;
     std::map<std::string, id<MTLComputePipelineState>> pipelines_;
 
@@ -44,12 +46,30 @@ class Device {
         if (!library)
             throw std::runtime_error(err.localizedDescription.UTF8String ?: "Metal library unavailable");
     }
+    // The startup worker loads pipelines while the simulation owner allocates buffers.
+    // Metal requires callers to serialize mutations to a shared residency set.
+    void trackAllocation(id<MTLAllocation> allocation, id<MTLAllocation> replacing = nil) const {
+        if (@available(macOS 15.0, iOS 18.0, *)) {
+            if (!residency) return;
+            std::lock_guard lock(residencyMutex_);
+            if (replacing) [residency removeAllocation:replacing];
+            [residency addAllocation:allocation];
+        }
+    }
+    void requestResidency() const {
+        if (@available(macOS 15.0, iOS 18.0, *)) {
+            if (!residency) return;
+            std::lock_guard lock(residencyMutex_);
+            [residency commit];
+            [residency requestResidency];
+        }
+    }
     Buffer allocate(size_t bytes, const void *init = nullptr) const {
         Buffer b = init ? [device newBufferWithBytes:init length:bytes options:MTLResourceStorageModeShared]
                         : [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
         if (!b)
             throw std::runtime_error("Could not allocate cloth GPU buffer");
-        if (@available(macOS 15.0,iOS 18.0,*)) [residency addAllocation:b];
+        trackAllocation(b);
         return b;
     }
     id<MTLComputePipelineState> pipeline(const char *name) {
@@ -80,7 +100,7 @@ class Device {
         }
         if (!p || p.threadExecutionWidth != 32)
             throw std::runtime_error(err.localizedDescription.UTF8String ?: "Requires 32-wide Metal SIMD groups");
-        if (@available(macOS 15.0,iOS 18.0,*)) [residency addAllocation:p];
+        trackAllocation(p);
         pipelines_[name] = p;
         return p;
     }

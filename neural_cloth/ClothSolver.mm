@@ -341,10 +341,7 @@ bool ClothSolver::prepareRepairCommands(unsigned sweeps) {
             [command setBarrier];
         }
     }
-    if (@available(macOS 15.0,iOS 18.0,*)) {
-        if (repairCommands_) [gpu_.residency removeAllocation:repairCommands_];
-        [gpu_.residency addAllocation:commands];
-    }
+    gpu_.trackAllocation(commands, repairCommands_);
     repairCommands_=commands; preparedSweeps_=sweeps;repairConfig_=config_;
     repairRanges_=gpu_.allocate(((sweeps+3)/4)*8);
     return true;
