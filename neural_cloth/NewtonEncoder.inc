@@ -77,9 +77,9 @@ void ClothSolver::newton(Command cmd, simd_float2 tolerance) {
             bind("cloth_tangent_build", {candidate, positions, elements_, pads, tangent_, newtonState_});
             [enc setBytes:&config_ length:sizeof(config_) atIndex:6];
             [enc setBuffer:padMask_ offset:0 atIndex:7];
-            Buffer reference = initialLinearization_ ?: positions;
+            Buffer reference = outer ? lastTangentPosition_ : (initialLinearization_ ?: positions);
             [enc setBuffer:reference offset:0 atIndex:8];
-            unsigned mode = outer==0 && initialLinearization_ ? 2 : 0;
+            unsigned mode = outer ? 3 : (initialLinearization_ ? 2 : 0);
             [enc setBytes:&mode length:4 atIndex:9];
             dispatch(3,64);
             bind("cloth_tangent_rows", {tangent_, blockStarts_, blockPieces_, rowMatrix_, newtonState_});
@@ -94,6 +94,8 @@ void ClothSolver::newton(Command cmd, simd_float2 tolerance) {
         }
         bind("cloth_cg_init", {gradient_, diagonal_, krylov_});
         [enc setBytes:&n_ length:4 atIndex:3];
+        [enc setBuffer:candidate offset:0 atIndex:4];
+        [enc setBuffer:lastTangentPosition_ offset:0 atIndex:5];
         area(false);
         if (assembled) {
             bind("cloth_cg_start", {krylov_, newtonState_, gradient_});

@@ -49,8 +49,10 @@ kernel void cloth_newton_field(device const float4* x [[buffer(0)]],device const
     if(lane==0)g[i]=v;
 }
 kernel void cloth_cg_init(device const float4* g [[buffer(0)]],device const float3x3* inv [[buffer(1)]],
-                         device Krylov* cg [[buffer(2)]],constant uint& n [[buffer(3)]],uint i [[thread_position_in_grid]]){
-    if(i>=n)return;float3 r=-g[i].xyz;cg[i]={float4(r,0),float4(inv[i]*r,0),float4(0),float4(0)};
+                         device Krylov* cg [[buffer(2)]],constant uint& n [[buffer(3)]],
+                         device const float4* candidate [[buffer(4)]],device float4* lastPosition [[buffer(5)]],
+                         uint i [[thread_position_in_grid]]){
+    if(i>=n)return;lastPosition[i]=candidate[i];float3 r=-g[i].xyz;cg[i]={float4(r,0),float4(inv[i]*r,0),float4(0),float4(0)};
 }
 // Cached products act on the direction directly. Initialize the reduction once
 // per Newton iterate; no perturbation points or probe scales are needed.

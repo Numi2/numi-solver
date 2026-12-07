@@ -27,7 +27,7 @@ class ClothSolver {
     void elasticTerms(Command cmd, Buffer x, unsigned mode);
     Buffer initialElementStatus_;
     void allocateTangent();
-    Buffer rowStarts_, rowNodes_, blockStarts_, blockPieces_, rowMatrix_, tangent_, newtonArgs_, newtonState_, newtonTrial_, newtonGradient_, krylov_;
+    Buffer lastTangentPosition_, rowStarts_, rowNodes_, blockStarts_, blockPieces_, rowMatrix_, tangent_, newtonArgs_, newtonState_, newtonTrial_, newtonGradient_, krylov_;
     void newton(Command cmd, simd_float2 tolerance);
     id<MTLIndirectCommandBuffer> repairCommands_ = nil;
     Buffer repairConstants_, repairRanges_;

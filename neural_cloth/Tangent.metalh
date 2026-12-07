@@ -21,7 +21,9 @@ kernel void cloth_tangent_build(device const float4* x [[buffer(0)]],device cons
     if(cornerIndex>=n)return;
     Element e=elements[j];float3 a[4],b[4],was[4];
     for(uint k=0;k<n;++k){a[k]=b[k]=x[e.nodes[k]].xyz;was[k]=old[e.nodes[k]].xyz;}
-    if(mode==2 && (!tri || !mask[j].bits)){
+    // During a Newton solve the old state, material and pads stay fixed.
+    // Identical vertex inputs reproduce every finite-difference column of this element.
+    if(mode==3 || (mode==2 && (!tri || !mask[j].bits))){
         bool same=true;
         for(uint k=0;k<n;++k)same=same && all(as_type<uint3>(a[k])==as_type<uint3>(preparedPosition[e.nodes[k]].xyz));
         if(same)return;

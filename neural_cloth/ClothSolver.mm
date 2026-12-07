@@ -68,6 +68,7 @@ ClothSolver::ClothSolver(Device &gpu, const Mesh &mesh, const std::string &weigh
     newtonTrial_ = gpu.allocate(n_ * 16);
     newtonGradient_ = gpu.allocate(n_ * 16);
     krylov_ = gpu.allocate(n_ * 64);
+    lastTangentPosition_ = gpu.allocate(positions.length);
     pads = gpu.allocate(2 * sizeof(nccloth::PadMotion));
     reactions = gpu.allocate(2 * sizeof(nccloth::PadResult));
     padMask_ = gpu.allocate(mesh.triangles * sizeof(nccloth::PadCandidates));
