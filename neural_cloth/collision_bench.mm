@@ -98,9 +98,13 @@ static void checkPackedPairs(Device &gpu, Config c, Buffer x, Buffer faces, Buff
     if (!full) {
       const auto records=static_cast<const Pair *>(pairs.contents);
       const auto ordered=static_cast<const unsigned *>(slots.contents);
-      for (unsigned k=0;k<reference.size();++k)
-        if (ordered[k]!=k || !samePair(reference[k],records[k]))
-          throw std::runtime_error("Packed contact differs from the exhaustive row reference");
+      unsigned k=0;
+      for (unsigned row=0; row<rows; ++row) {
+        for (unsigned j=0; j<referenceCounts[row]; ++j,++k) {
+          if (ordered[k]!=k || records[k].vertexTriangle!=unsigned(row<nodes) || !samePair(reference[k],records[k]))
+            throw std::runtime_error("Packed contact geometry or feature type differs from its query row");
+        }
+      }
     }
   }
 }

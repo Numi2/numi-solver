@@ -235,7 +235,7 @@ kernel void cloth_pair_force(device const float4* x [[buffer(0)]],device const f
                              device atomic_uint* status [[buffer(6)]],constant Config& c [[buffer(7)]],
                              uint i [[thread_position_in_grid]]){
     if(i>=total[0])return;
-    uint slot=slots[i];uint4 ids=pairs[slot].nodes;bool vt=slot/c.limits.x<c.counts.x;
+    uint slot=slots[i];uint4 ids=pairs[slot].nodes;bool vt=pairs[slot].vertexTriangle!=0;
     auto s=stencil(vt,ids,x);
     float dist=length(s.difference), prior=pairs[slot].normalPrior.w;
     if(!(dist>1.e-8f && prior>1.e-8f)){fail(status,InitialIntersection);out[i]=PairResult{};return;}
@@ -291,7 +291,7 @@ kernel void cloth_pair_limit(device const float4* x [[buffer(0)]],device const f
                              device const Pair* pairs [[buffer(2)]],device const uint* slots [[buffer(3)]],
                              device const uint* total [[buffer(4)]],device atomic_uint* fraction [[buffer(5)]],
                              constant Config& c [[buffer(6)]],uint i [[thread_position_in_grid]]){
-    if(i>=total[0])return;uint slot=slots[i];bool vt=slot/c.limits.x<c.counts.x;uint4 ids=pairs[slot].nodes;
+    if(i>=total[0])return;uint slot=slots[i];bool vt=pairs[slot].vertexTriangle!=0;uint4 ids=pairs[slot].nodes;
     auto st=stencil(vt,ids,x);float dist=length(st.difference);
     if(!(dist>1.e-8f)){atomic_fetch_min_explicit(fraction,0u,memory_order_relaxed);return;}
     float3 normal=st.difference/dist;uint split=vt?1:2;float alpha=1;
@@ -342,7 +342,7 @@ kernel void cloth_self_sweep(device const float4* old [[buffer(0)]],device const
                           device const Pair* pairs [[buffer(2)]],device const uint* slots [[buffer(3)]],
                           device const uint* total [[buffer(4)]],device atomic_uint* status [[buffer(5)]],
                           constant Config& cfg [[buffer(6)]],uint i [[thread_position_in_grid]]){
-    if(i>=total[0])return;uint slot=slots[i];bool vt=slot/cfg.limits.x<cfg.counts.x;uint4 v=pairs[slot].nodes;
+    if(i>=total[0])return;uint slot=slots[i];bool vt=pairs[slot].vertexTriangle!=0;uint4 v=pairs[slot].nodes;
     float3 p[4],d[4];for(uint k=0;k<4;++k){p[k]=old[v[k]].xyz;d[k]=x[v[k]].xyz-p[k];}
     float speed=0;uint split=vt?1:2;
     for(uint a=0;a<split;++a)for(uint b=split;b<4;++b)speed=max(speed,length(d[a]-d[b]));

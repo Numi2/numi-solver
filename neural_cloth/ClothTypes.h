@@ -24,7 +24,8 @@ struct Pair {
     U nodes;
     Q weights, normalPrior;
     float strength;
-}; // query row determines VT or EE
+    unsigned vertexTriangle;
+};
 struct PairResult {
     Q grad;
     Q weights;

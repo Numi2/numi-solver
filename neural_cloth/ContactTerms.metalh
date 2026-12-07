@@ -43,7 +43,7 @@ inline Pair contactFrame(bool vt,uint4 ids,Stencil r,float prior,device const fl
         float interior=min(min(r.weights.x,r.weights.y),min(-r.weights.z,-r.weights.w));
         weight=smoothstep(0.f,.001f,angle)*smoothstep(0.f,.04f,interior);
     }
-    return {ids,r.weights,float4(r.difference/max(prior,1.e-12f),prior),weight};
+    return {ids,r.weights,float4(r.difference/max(prior,1.e-12f),prior),weight,uint(vt)};
 }
 inline PairResult selfTerm(Pair pair,thread const float3* x,thread const float3* old,constant Config& c){
     if(pair.strength==0)return PairResult{};
